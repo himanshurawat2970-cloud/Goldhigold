@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-GoldDrop Voucher Checker + Manual OTP Autoclaim Bot (Parallel Checking + Claim Voucher Support)
+GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
+- Exact 12-char alphanumeric code filter (mixed letters + digits, any starting char)
+- 5 parallel workers (non-blocking single global pool)
+- Auto-merges forwarded bursts into one clean batch
 """
 import os
 import re
@@ -40,16 +43,17 @@ ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
 # ═══════════════════════════════ SPEED & PARALLEL CONFIG ═══════════════════════════════
-PARALLEL_COUPONS = 6        # 5 to 8 parallel coupons checked simultaneously
-CFSOLVE_CONCURRENCY = 6     # parallel cfsolve processes
-CHECK_TIMEOUT = 35
-TURNSTILE_TIMEOUT = 100
-TURNSTILE_RETRIES = 3
+PARALLEL_COUPONS = 5        # Exact 5 parallel workers for checking
+CFSOLVE_CONCURRENCY = 5     # Matches 5 parallel workers (no thread starvation)
+CHECK_TIMEOUT = 25
+TURNSTILE_TIMEOUT = 65
+TURNSTILE_RETRIES = 2
 CHECK_ATTEMPTS_PER_PASS = 2
-INTER_REQUEST_DELAY = (0.3, 0.9)
+INTER_REQUEST_DELAY = (0.15, 0.45)
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
 BOOKING_TOKEN_MAX_AGE = 210
+FORWARD_DEBOUNCE_SECS = 1.4
 
 # ═══════════════════════════════ FILES & STATE ═══════════════════════════════
 ALL_VALID_FILE = "all_valid_codes.txt"
@@ -69,7 +73,9 @@ DEFAULT_NAMES = [
 ]
 
 CFSOLVE_SEM = threading.Semaphore(CFSOLVE_CONCURRENCY)
-executor = ThreadPoolExecutor(max_workers=max(8, PARALLEL_COUPONS + 4))
+# Separate pools so batch orchestration never blocks workers
+orchestrator_pool = ThreadPoolExecutor(max_workers=6)
+check_worker_pool = ThreadPoolExecutor(max_workers=PARALLEL_COUPONS)
 
 STATE_LOCK = threading.Lock()
 file_lock = threading.Lock()
@@ -79,6 +85,10 @@ user_sessions = {}
 stop_bulk_users = set()
 mobile_stats = {}
 all_valid_set = set()
+
+# Debounce buffer for rapid forwarded messages from a user
+_pending_batches = {}
+_pending_lock = threading.Lock()
 
 
 def _user_dir(uid: int) -> Path:
@@ -293,13 +303,10 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
             timeout=timeout,
         )
         if r.returncode != 0:
-            print(f"   [cfsolve] rc={r.returncode} err={(r.stderr or '')[-400:]}", flush=True)
+            print(f"   [cfsolve] rc={r.returncode} err={(r.stderr or '')[-300:]}", flush=True)
             return None
 
-        tok = _extract_token_from_stdout(r.stdout or "")
-        if tok:
-            return tok
-        return None
+        return _extract_token_from_stdout(r.stdout or "")
     except subprocess.TimeoutExpired:
         print(f"   [cfsolve] timeout {timeout}s", flush=True)
         return None
@@ -318,7 +325,7 @@ def solve_turnstile(page_path: str = "/login"):
         if tok:
             return tok
         if attempt < TURNSTILE_RETRIES:
-            time.sleep(min(1.5 * attempt, 4) + random.uniform(0.2, 0.7))
+            time.sleep(0.8 * attempt + random.uniform(0.1, 0.4))
     return None
 
 
@@ -335,7 +342,7 @@ def _start_background_booking_presolve(uid: int):
                     "ts": time.time(),
                 }
 
-    executor.submit(_worker)
+    orchestrator_pool.submit(_worker)
 
 
 def _get_booking_token_fast(uid: int) -> str | None:
@@ -349,49 +356,36 @@ def _get_booking_token_fast(uid: int) -> str | None:
             return tok
     return solve_turnstile("/booking")
 
-# ═══════════════════════════════ CODE EXTRACTION & SITE CALLS ═══════════════════════════════
-BLACKLIST_WORDS = {
-    "FOUND", "CODE", "CODES", "VOUCHER", "VOUCHERS", "PROMO", "PROMOS",
-    "VALID", "INVALID", "EXPIRED", "USED", "NEW", "OLD", "FREE",
-    "CLAIM", "REDEEM", "AVAILABLE", "NOT", "ONLY", "HURRY", "LIMITED",
-    "OFFER", "OFFERS", "BONUS", "SUCCESS", "FAILED", "TODAY", "NOW",
-    "FAST", "GRAB", "LIVE", "START", "END", "MESSAGE", "ALERT",
-    "TELEGRAM", "GROUP", "JOIN", "SHARE", "LINK", "UPDATE", "CHECK",
-}
+# ═══════════════════════════════ STRICT 12-CHAR CODE EXTRACTION ═══════════════════════════════
+def is_valid_12char_voucher(code: str) -> bool:
+    """
+    Exact 12-char alphanumeric voucher code (e.g., AJNR4D6CM7GG, AGVC9K6D7MBU, 3X9A7B2C1D4E).
+    Must be 12 chars [A-Z0-9], starting with any letter or digit, containing at least 1 letter and 1 digit.
+    """
+    c = (code or "").strip().upper()
+    if len(c) != 12:
+        return False
+    if not re.fullmatch(r"[A-Z0-9]{12}", c):
+        return False
+    return any(ch.isalpha() for ch in c) and any(ch.isdigit() for ch in c)
 
 
 def extract_codes_flexible(text: str) -> list[str]:
+    """Extracts ONLY exact 12-char mixed alphanumeric voucher codes; ignores all other words/numbers."""
     if not text:
         return []
     found = []
     seen = set()
 
-    def _add(cand: str):
-        c = (cand or "").strip().upper()
-        if c and c not in BLACKLIST_WORDS and c not in seen and re.fullmatch(r"[A-Z0-9]{6,25}", c):
-            seen.add(c)
-            found.append(c)
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m = re.search(
-            r"(?:Reward\s*Code|Voucher\s*Code|Winning\s*Code|Voucher|Code|Promo)\s*(?:is|[:=\-])?\s*([A-Z0-9]{6,25})",
-            line,
-            re.IGNORECASE,
-        )
-        if m:
-            _add(m.group(1))
-        for tok in re.findall(r"\b([A-Z0-9]{6,25})\b", line.upper()):
-            if any(ch.isalpha() for ch in tok) and any(ch.isdigit() for ch in tok):
-                _add(tok)
-            elif re.fullmatch(r"[A-Z0-9]{8,25}", tok) and tok not in BLACKLIST_WORDS:
-                _add(tok)
+    for tok in re.findall(r"(?<![A-Z0-9])([A-Za-z0-9]{12})(?![A-Za-z0-9])", text):
+        cand = tok.upper()
+        if is_valid_12char_voucher(cand) and cand not in seen:
+            seen.add(cand)
+            found.append(cand)
 
     return found
 
-
+# ═══════════════════════════════ SITE CALLS ═══════════════════════════════
 def warm_session(s):
     try:
         s.get(f"{BASE}/", headers={"referer": BASE}, timeout=CHECK_TIMEOUT, allow_redirects=True)
@@ -534,7 +528,6 @@ def check_single_code(voucher: str):
 
 
 def send_otp_for_claim(voucher: str, mobile: str):
-    """Creates session, solves Turnstile via cfsolve, submits /login with valid voucher + mobile so OTP is sent."""
     s = curl_requests.Session(impersonate=IMPERSONATE)
     warm_session(s)
     token = solve_turnstile("/login")
@@ -581,7 +574,6 @@ def verify_otp_and_get_booking(s, otp: str):
 
 
 def attempt_claim_with_upi(uid: int, s, upi_id: str, st_otp_time: str):
-    """Returns ('SUCCESS', msg) | ('UPI_DEAD', reason) | ('ERROR', reason)."""
     token2 = _get_booking_token_fast(uid)
     if not token2:
         return ("ERROR", "Booking Turnstile solve nahi ho paya.")
@@ -676,6 +668,38 @@ def _notify_admins_secret_valid(code: str, uid: int, username: str | None):
             pass
 
 
+def _enqueue_codes_debounced(chat_id: int, uid: int, username: str | None, codes: list[str]):
+    """Merges rapid forwarded messages from the same user into 1 clean batch."""
+    with _pending_lock:
+        entry = _pending_batches.get(uid)
+        if entry is None:
+            entry = {"chat_id": chat_id, "username": username, "codes": [], "seen": set(), "timer": None}
+            _pending_batches[uid] = entry
+        for c in codes:
+            if c not in entry["seen"]:
+                entry["seen"].add(c)
+                entry["codes"].append(c)
+        if entry["timer"] is not None:
+            entry["timer"].cancel()
+
+        def _flush():
+            with _pending_lock:
+                data = _pending_batches.pop(uid, None)
+            if data and data["codes"]:
+                orchestrator_pool.submit(
+                    _run_batch_check,
+                    data["chat_id"],
+                    uid,
+                    data["username"],
+                    data["codes"],
+                )
+
+        t = threading.Timer(FORWARD_DEBOUNCE_SECS, _flush)
+        t.daemon = True
+        entry["timer"] = t
+        t.start()
+
+
 def _run_batch_check(chat_id: int, uid: int, username: str | None, codes: list[str]):
     with STATE_LOCK:
         stop_bulk_users.discard(uid)
@@ -683,48 +707,47 @@ def _run_batch_check(chat_id: int, uid: int, username: str | None, codes: list[s
     total = len(codes)
     status_msg = bot.send_message(
         chat_id,
-        f"⏳ Parallel checking <b>{total}</b> code(s) ({PARALLEL_COUPONS} concurrent)...",
+        f"⚡ Checking <b>{total}</b> code(s) ({PARALLEL_COUPONS} parallel workers)...",
     )
     valid_found = []
     dead_cnt = 0
     err_cnt = 0
     done_cnt = 0
 
-    with ThreadPoolExecutor(max_workers=PARALLEL_COUPONS) as batch_pool:
-        future_to_code = {batch_pool.submit(check_single_code, c): c for c in codes}
-        for fut in as_completed(future_to_code):
-            code = future_to_code[fut]
-            done_cnt += 1
+    future_to_code = {check_worker_pool.submit(check_single_code, c): c for c in codes}
+    for fut in as_completed(future_to_code):
+        code = future_to_code[fut]
+        done_cnt += 1
+        try:
+            res, info = fut.result()
+        except Exception as e:
+            res, info = "ERROR", str(e)
+
+        if res == "VALID":
+            valid_found.append(code)
+            record_valid_code(uid, code)
+            _notify_admins_secret_valid(code, uid, username)
+        elif res == "DEAD":
+            dead_cnt += 1
+        else:
+            err_cnt += 1
+
+        if done_cnt % PARALLEL_COUPONS == 0 or done_cnt == total:
             try:
-                res, info = fut.result()
-            except Exception as e:
-                res, info = "ERROR", str(e)
-
-            if res == "VALID":
-                valid_found.append(code)
-                record_valid_code(uid, code)
-                _notify_admins_secret_valid(code, uid, username)
-            elif res == "DEAD":
-                dead_cnt += 1
-            else:
-                err_cnt += 1
-
-            if done_cnt == 1 or done_cnt % PARALLEL_COUPONS == 0 or done_cnt == total:
-                try:
-                    bot.edit_message_text(
-                        f"⏳ Parallel Progress: <b>{done_cnt}/{total}</b>\n"
-                        f"✅ Valid: <b>{len(valid_found)}</b> | 🛑 Dead: <b>{dead_cnt}</b> | ⚠️ Err: <b>{err_cnt}</b>",
-                        chat_id,
-                        status_msg.message_id,
-                    )
-                except Exception:
-                    pass
+                bot.edit_message_text(
+                    f"⚡ Progress: <b>{done_cnt}/{total}</b> ({PARALLEL_COUPONS} parallel)\n"
+                    f"✅ Valid: <b>{len(valid_found)}</b> | 🛑 Dead: <b>{dead_cnt}</b> | ⚠️ Err: <b>{err_cnt}</b>",
+                    chat_id,
+                    status_msg.message_id,
+                )
+            except Exception:
+                pass
 
     u_valid_path = _user_valid_file(uid)
     all_u_codes = get_user_valid_codes(uid)
 
     summary = (
-        f"✅ <b>Parallel Check Complete ({total})</b>\n"
+        f"✅ <b>Check Complete ({total})</b>\n"
         f"• Valid in batch: <b>{len(valid_found)}</b>\n"
         f"• Dead: <b>{dead_cnt}</b>\n"
         f"• Error: <b>{err_cnt}</b>\n"
@@ -784,10 +807,10 @@ def handle_doc(message):
     text = raw.decode("utf-8", errors="ignore")
     codes = extract_codes_flexible(text)
     if not codes:
-        bot.send_message(message.chat.id, "File mein koi code nahi mila.")
+        bot.send_message(message.chat.id, "File mein koi 12-char valid format code nahi mila.")
         return
 
-    executor.submit(_run_batch_check, message.chat.id, uid, message.from_user.username, codes)
+    orchestrator_pool.submit(_run_batch_check, message.chat.id, uid, message.from_user.username, codes)
 
 
 def _process_claim_with_available_upis(chat_id: int, uid: int, claim_state: dict):
@@ -836,7 +859,7 @@ def handle_text(message):
         _set_state(uid, "check_codes")
         bot.send_message(
             message.chat.id,
-            f"Ek ya multiple codes paste karein (ya <code>.txt</code> file bhejein) — ek saath <b>{PARALLEL_COUPONS}</b> parallel check honge.",
+            f"12-digit alphanumeric codes paste/forward karein (ya <code>.txt</code> file bhejein) — <b>{PARALLEL_COUPONS}</b> parallel workers ek saath check karenge.",
         )
         return
 
@@ -873,8 +896,8 @@ def handle_text(message):
         _set_state(uid, "claim_voucher", {"session": None, "st_otp_time": "34", "voucher": None})
         extra = ""
         if saved_valid:
-            extra = f"\n\n💡 Aapke <code>valid.txt</code> mein pehla code: <code>{html.escape(saved_valid[0])}</code> (ise use karna hai toh <code>use</code> likhein ya naya code bhejein)"
-        bot.send_message(message.chat.id, f"Claim karne ke liye valid voucher code bhejein:{extra}")
+            extra = f"\n\n💡 Aapke <code>valid.txt</code> mein pehla code: <code>{html.escape(saved_valid[0])}</code> (ise use karna hai toh <code>use</code> likhein ya 12-char code bhejein)"
+        bot.send_message(message.chat.id, f"Claim karne ke liye 12-char valid voucher code bhejein:{extra}")
         return
 
     state = _get_state(uid)
@@ -899,15 +922,15 @@ def handle_text(message):
         if txt.lower() == "use":
             saved_valid = get_user_valid_codes(uid)
             if not saved_valid:
-                bot.send_message(message.chat.id, "Aapke <code>valid.txt</code> mein koi code nahi hai. Voucher code bhejein:")
+                bot.send_message(message.chat.id, "Aapke <code>valid.txt</code> mein koi code nahi hai. 12-char voucher code bhejein:")
                 return
             chosen_code = saved_valid[0]
         else:
             extracted = extract_codes_flexible(txt)
             chosen_code = extracted[0] if extracted else txt.strip().upper()
 
-        if not re.fullmatch(r"[A-Z0-9]{4,25}", chosen_code):
-            bot.send_message(message.chat.id, "Sahi voucher code bhejein:")
+        if not is_valid_12char_voucher(chosen_code):
+            bot.send_message(message.chat.id, "Sahi 12-digit alphanumeric voucher code bhejein (jaise <code>AJNR4D6CM7GG</code>):")
             return
 
         _set_state(uid, "claim_mobile", {"voucher": chosen_code, "session": None, "st_otp_time": "34"})
@@ -925,7 +948,7 @@ def handle_text(message):
         claim_voucher = state.get("claim", {}).get("voucher")
         if not claim_voucher:
             _set_state(uid, "claim_voucher", {"session": None, "st_otp_time": "34"})
-            bot.send_message(message.chat.id, "Pehle claim karne ke liye voucher code bhejein:")
+            bot.send_message(message.chat.id, "Pehle claim karne ke liye 12-char voucher code bhejein:")
             return
 
         wait_m = bot.send_message(message.chat.id, "⏳ Turnstile solve karke OTP bheja ja raha hai...")
@@ -944,7 +967,7 @@ def handle_text(message):
                 pass
             bot.send_message(message.chat.id, f"📩 OTP bhej diya gaya hai ({mob}). OTP enter karein:")
 
-        executor.submit(_send_otp_worker)
+        orchestrator_pool.submit(_send_otp_worker)
         return
 
     if mode == "claim_otp":
@@ -975,7 +998,7 @@ def handle_text(message):
             claim_state["st_otp_time"] = st_otp_time
             _process_claim_with_available_upis(message.chat.id, uid, claim_state)
 
-        executor.submit(_verify_and_claim_worker)
+        orchestrator_pool.submit(_verify_and_claim_worker)
         return
 
     if mode == "claim_new_upi":
@@ -1005,12 +1028,12 @@ def handle_text(message):
                 pass
             _process_claim_with_available_upis(message.chat.id, uid, claim_state)
 
-        executor.submit(_retry_new_upi_worker)
+        orchestrator_pool.submit(_retry_new_upi_worker)
         return
 
     codes = extract_codes_flexible(txt)
     if codes:
-        executor.submit(_run_batch_check, message.chat.id, uid, message.from_user.username, codes)
+        _enqueue_codes_debounced(message.chat.id, uid, message.from_user.username, codes)
     else:
         bot.send_message(message.chat.id, "<b>Check Codes</b> ya <b>Autoclaim</b> chunein.", reply_markup=main_menu_kb(uid))
 
@@ -1018,7 +1041,7 @@ def handle_text(message):
 def main():
     resolved = _resolve_cfsolve_bin()
     print(f"[cfsolve] binary: {resolved or 'NOT FOUND'}", flush=True)
-    print(f"[parallel] coupons={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY}", flush=True)
+    print(f"[parallel] workers={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY}", flush=True)
     print(f"[mobiles] {len(MOBILES_POOL)} mobiles in pool", flush=True)
     print(f"[names] {len(NAMES_POOL)} names in pool", flush=True)
     print("GoldDrop Checker + Autoclaim Bot Running...", flush=True)
