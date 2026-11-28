@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- Exact 12-char alphanumeric code filter (mixed letters + digits, any starting char)
-- 5 parallel workers (non-blocking single global pool)
-- Auto-merges forwarded bursts into one clean batch
+- 8 parallel workers for checking & cfsolve
+- Exact 12-char alphanumeric voucher code filter
+- Smart UPI handling (works via 'Set UPI' OR direct UPI text inside Autoclaim menu)
 """
 import os
 import re
@@ -43,17 +43,17 @@ ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
 # ═══════════════════════════════ SPEED & PARALLEL CONFIG ═══════════════════════════════
-PARALLEL_COUPONS = 5        # Exact 5 parallel workers for checking
-CFSOLVE_CONCURRENCY = 5     # Matches 5 parallel workers (no thread starvation)
+PARALLEL_COUPONS = 8        # 8 parallel workers for checking
+CFSOLVE_CONCURRENCY = 8     # 8 concurrent cfsolve processes
 CHECK_TIMEOUT = 25
 TURNSTILE_TIMEOUT = 65
 TURNSTILE_RETRIES = 2
 CHECK_ATTEMPTS_PER_PASS = 2
-INTER_REQUEST_DELAY = (0.15, 0.45)
+INTER_REQUEST_DELAY = (0.12, 0.35)
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
 BOOKING_TOKEN_MAX_AGE = 210
-FORWARD_DEBOUNCE_SECS = 1.4
+FORWARD_DEBOUNCE_SECS = 1.2
 
 # ═══════════════════════════════ FILES & STATE ═══════════════════════════════
 ALL_VALID_FILE = "all_valid_codes.txt"
@@ -73,20 +73,18 @@ DEFAULT_NAMES = [
 ]
 
 CFSOLVE_SEM = threading.Semaphore(CFSOLVE_CONCURRENCY)
-# Separate pools so batch orchestration never blocks workers
-orchestrator_pool = ThreadPoolExecutor(max_workers=6)
+orchestrator_pool = ThreadPoolExecutor(max_workers=8)
 check_worker_pool = ThreadPoolExecutor(max_workers=PARALLEL_COUPONS)
 
 STATE_LOCK = threading.Lock()
 file_lock = threading.Lock()
 
-# user_id -> {"mode": None | "check_codes" | "set_upi" | "claim_voucher" | "claim_mobile" | "claim_otp" | "claim_new_upi", "claim": {...}}
+# user_id -> {"mode": None | "autoclaim_menu" | "check_codes" | "set_upi" | "claim_voucher" | "claim_mobile" | "claim_otp" | "claim_new_upi", "claim": {...}}
 user_sessions = {}
 stop_bulk_users = set()
 mobile_stats = {}
 all_valid_set = set()
 
-# Debounce buffer for rapid forwarded messages from a user
 _pending_batches = {}
 _pending_lock = threading.Lock()
 
@@ -135,19 +133,32 @@ def get_user_upis(uid: int) -> list[str]:
     return []
 
 
-def save_user_upis(uid: int, upis: list[str]):
+def save_user_upis(uid: int, upis: list[str], append_existing: bool = False):
     with file_lock:
         clean = []
         seen = set()
+        if append_existing:
+            p = _user_upi_file(uid)
+            if p.exists():
+                try:
+                    existing = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(existing, list):
+                        for u in existing:
+                            u_clean = str(u).strip()
+                            if u_clean and u_clean.lower() not in seen:
+                                seen.add(u_clean.lower())
+                                clean.append(u_clean)
+                except Exception:
+                    pass
         for u in upis:
             u_clean = u.strip()
-            if u_clean and u_clean not in seen:
-                seen.add(u_clean)
+            if u_clean and u_clean.lower() not in seen:
+                seen.add(u_clean.lower())
                 clean.append(u_clean)
             if len(clean) >= MAX_USER_UPIS:
                 break
         _user_upi_file(uid).write_text(
-            json.dumps(clean, indent=2, ensure_ascii=False),
+            json.dumps(clean[:MAX_USER_UPIS], indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
 
@@ -156,7 +167,7 @@ def remove_user_upi(uid: int, upi_to_remove: str):
     target = upi_to_remove.strip().lower()
     cur = get_user_upis(uid)
     updated = [u for u in cur if u.strip().lower() != target]
-    save_user_upis(uid, updated)
+    save_user_upis(uid, updated, append_existing=False)
 
 
 def is_valid_upi_format(upi: str) -> bool:
@@ -325,7 +336,7 @@ def solve_turnstile(page_path: str = "/login"):
         if tok:
             return tok
         if attempt < TURNSTILE_RETRIES:
-            time.sleep(0.8 * attempt + random.uniform(0.1, 0.4))
+            time.sleep(0.5 * attempt + random.uniform(0.1, 0.3))
     return None
 
 
@@ -358,10 +369,6 @@ def _get_booking_token_fast(uid: int) -> str | None:
 
 # ═══════════════════════════════ STRICT 12-CHAR CODE EXTRACTION ═══════════════════════════════
 def is_valid_12char_voucher(code: str) -> bool:
-    """
-    Exact 12-char alphanumeric voucher code (e.g., AJNR4D6CM7GG, AGVC9K6D7MBU, 3X9A7B2C1D4E).
-    Must be 12 chars [A-Z0-9], starting with any letter or digit, containing at least 1 letter and 1 digit.
-    """
     c = (code or "").strip().upper()
     if len(c) != 12:
         return False
@@ -371,7 +378,6 @@ def is_valid_12char_voucher(code: str) -> bool:
 
 
 def extract_codes_flexible(text: str) -> list[str]:
-    """Extracts ONLY exact 12-char mixed alphanumeric voucher codes; ignores all other words/numbers."""
     if not text:
         return []
     found = []
@@ -640,7 +646,7 @@ def _get_state(uid: int) -> dict:
         return {"mode": sess["mode"], "claim": dict(sess["claim"])}
 
 
-def _close_claim_session(uid: int):
+def _close_claim_session(uid: int, next_mode: str | None = None):
     with STATE_LOCK:
         sess = user_sessions.get(uid)
         if sess:
@@ -651,7 +657,7 @@ def _close_claim_session(uid: int):
                 except Exception:
                     pass
             sess["claim"] = {}
-            sess["mode"] = None
+            sess["mode"] = next_mode
 
 
 def _notify_admins_secret_valid(code: str, uid: int, username: str | None):
@@ -669,7 +675,6 @@ def _notify_admins_secret_valid(code: str, uid: int, username: str | None):
 
 
 def _enqueue_codes_debounced(chat_id: int, uid: int, username: str | None, codes: list[str]):
-    """Merges rapid forwarded messages from the same user into 1 clean batch."""
     with _pending_lock:
         entry = _pending_batches.get(uid)
         if entry is None:
@@ -765,7 +770,7 @@ def _run_batch_check(chat_id: int, uid: int, username: str | None, codes: list[s
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     uid = message.from_user.id
-    _close_claim_session(uid)
+    _close_claim_session(uid, None)
     bot.send_message(
         message.chat.id,
         "<b>GoldDrop Bot Ready</b>\n\nNeeche se option chunein:",
@@ -828,7 +833,7 @@ def _process_claim_with_available_upis(chat_id: int, uid: int, claim_state: dict
         if status == "SUCCESS":
             remove_user_upi(uid, upi)
             remaining = len(get_user_upis(uid))
-            _close_claim_session(uid)
+            _close_claim_session(uid, None)
             bot.send_message(
                 chat_id,
                 f"✅ {html.escape(info)}\n"
@@ -844,19 +849,34 @@ def _process_claim_with_available_upis(chat_id: int, uid: int, claim_state: dict
     bot.send_message(chat_id, "Send your new unused UPI")
 
 
+def _save_upi_lines_and_reply(chat_id: int, uid: int, raw_text: str):
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    valid_upis = [u for u in lines if is_valid_upi_format(u)][:MAX_USER_UPIS]
+    if not valid_upis:
+        bot.send_message(chat_id, "Valid UPI IDs bhejein (jaise <code>name@okaxis</code>), har line mein ek.")
+        return
+    save_user_upis(uid, valid_upis, append_existing=False)
+    _set_state(uid, "autoclaim_menu")
+    saved_now = get_user_upis(uid)
+    bot.send_message(
+        chat_id,
+        f"✅ <b>{len(saved_now)}/{MAX_USER_UPIS}</b> UPI IDs save ho gayin.",
+        reply_markup=autoclaim_menu_kb(),
+    )
+
+
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def handle_text(message):
     uid = message.from_user.id
     txt = (message.text or "").strip()
 
     if txt == "⬅️ Main Menu":
-        _close_claim_session(uid)
+        _close_claim_session(uid, None)
         bot.send_message(message.chat.id, "Main Menu:", reply_markup=main_menu_kb(uid))
         return
 
     if txt == "Check Codes":
-        _close_claim_session(uid)
-        _set_state(uid, "check_codes")
+        _close_claim_session(uid, "check_codes")
         bot.send_message(
             message.chat.id,
             f"12-digit alphanumeric codes paste/forward karein (ya <code>.txt</code> file bhejein) — <b>{PARALLEL_COUPONS}</b> parallel workers ek saath check karenge.",
@@ -864,11 +884,11 @@ def handle_text(message):
         return
 
     if txt == "Autoclaim":
-        _close_claim_session(uid)
+        _close_claim_session(uid, "autoclaim_menu")
         upis = get_user_upis(uid)
         bot.send_message(
             message.chat.id,
-            f"<b>Autoclaim Menu</b>\nSaved UPIs: <b>{len(upis)}/{MAX_USER_UPIS}</b>",
+            f"<b>Autoclaim Menu</b>\nSaved UPIs: <b>{len(upis)}/{MAX_USER_UPIS}</b>\n\nUPI save karne ke liye <b>Set UPI</b> tap karein (ya seedha UPI ID bhej dein), aur claim ke liye <b>Claim</b> tap karein.",
             reply_markup=autoclaim_menu_kb(),
         )
         return
@@ -904,18 +924,11 @@ def handle_text(message):
     mode = state.get("mode")
 
     if mode == "set_upi":
-        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-        valid_upis = [u for u in lines if is_valid_upi_format(u)][:MAX_USER_UPIS]
-        if not valid_upis:
-            bot.send_message(message.chat.id, "Valid UPI IDs bhejein (jaise <code>name@okaxis</code>), har line mein ek.")
-            return
-        save_user_upis(uid, valid_upis)
-        _set_state(uid, None)
-        bot.send_message(
-            message.chat.id,
-            f"✅ <b>{len(valid_upis)}/{MAX_USER_UPIS}</b> UPI IDs save ho gayin.",
-            reply_markup=autoclaim_menu_kb(),
-        )
+        _save_upi_lines_and_reply(message.chat.id, uid, txt)
+        return
+
+    if mode == "autoclaim_menu" and is_valid_upi_format(txt.splitlines()[0].strip() if txt.splitlines() else ""):
+        _save_upi_lines_and_reply(message.chat.id, uid, txt)
         return
 
     if mode == "claim_voucher":
@@ -956,7 +969,7 @@ def handle_text(message):
         def _send_otp_worker():
             sess, err = send_otp_for_claim(claim_voucher, mob)
             if not sess:
-                _close_claim_session(uid)
+                _close_claim_session(uid, "autoclaim_menu")
                 bot.send_message(message.chat.id, f"❌ {html.escape(err or 'OTP send failed')}", reply_markup=autoclaim_menu_kb())
                 return
             _set_state(uid, "claim_otp", {"voucher": claim_voucher, "mobile": mob, "session": sess, "st_otp_time": "34"})
@@ -979,7 +992,7 @@ def handle_text(message):
         claim_state = state.get("claim", {})
         sess = claim_state.get("session")
         if not sess:
-            _close_claim_session(uid)
+            _close_claim_session(uid, "autoclaim_menu")
             bot.send_message(message.chat.id, "Session expire ho gaya. Dubara <b>Claim</b> tap karein.", reply_markup=autoclaim_menu_kb())
             return
 
@@ -992,7 +1005,7 @@ def handle_text(message):
             except Exception:
                 pass
             if not ok:
-                _close_claim_session(uid)
+                _close_claim_session(uid, "autoclaim_menu")
                 bot.send_message(message.chat.id, f"❌ {html.escape(err or 'OTP verification failed')}", reply_markup=autoclaim_menu_kb())
                 return
             claim_state["st_otp_time"] = st_otp_time
@@ -1007,15 +1020,11 @@ def handle_text(message):
             bot.send_message(message.chat.id, "Send your new unused UPI")
             return
 
-        cur_upis = get_user_upis(uid)
-        if len(cur_upis) >= MAX_USER_UPIS:
-            cur_upis = cur_upis[: MAX_USER_UPIS - 1]
-        cur_upis.append(new_upi)
-        save_user_upis(uid, cur_upis)
+        save_user_upis(uid, [new_upi], append_existing=True)
 
         claim_state = state.get("claim", {})
         if not claim_state.get("session"):
-            _set_state(uid, None)
+            _set_state(uid, "autoclaim_menu")
             bot.send_message(message.chat.id, f"✅ UPI <code>{html.escape(new_upi)}</code> save ho gayi.", reply_markup=autoclaim_menu_kb())
             return
 
