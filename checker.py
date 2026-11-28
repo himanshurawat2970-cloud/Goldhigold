@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
+GoldDrop Voucher Checker + Manual OTP Autoclaim Bot (Fast /booking Pre-Solve)
 """
 import os
 import re
@@ -49,6 +49,7 @@ CHECK_ATTEMPTS_PER_PASS = 2
 INTER_REQUEST_DELAY = (0.6, 1.5)
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
+BOOKING_TOKEN_MAX_AGE = 210
 
 # ═══════════════════════════════ FILES & STATE ═══════════════════════════════
 ALL_VALID_FILE = "all_valid_codes.txt"
@@ -303,6 +304,36 @@ def solve_turnstile(page_path: str = "/login"):
             time.sleep(min(1.5 * attempt, 4) + random.uniform(0.2, 0.7))
     return None
 
+
+def _start_background_booking_presolve(uid: int):
+    """OTP bhejne ke baad /booking ka Turnstile token background mein pre-solve karta hai."""
+    def _worker():
+        tok = solve_turnstile("/booking")
+        if not tok:
+            return
+        with STATE_LOCK:
+            sess = user_sessions.get(uid)
+            if sess and sess.get("mode") in ("claim_otp", "claim_new_upi"):
+                sess.setdefault("claim", {})["presolved_booking_token"] = {
+                    "token": tok,
+                    "ts": time.time(),
+                }
+
+    executor.submit(_worker)
+
+
+def _get_booking_token_fast(uid: int) -> str | None:
+    """Fresh background pre-solved /booking token le ya turant solve kare."""
+    with STATE_LOCK:
+        sess = user_sessions.get(uid)
+        cached = (sess or {}).get("claim", {}).pop("presolved_booking_token", None) if sess else None
+    if isinstance(cached, dict):
+        tok = cached.get("token")
+        ts = cached.get("ts", 0.0)
+        if tok and (time.time() - ts) <= BOOKING_TOKEN_MAX_AGE:
+            return tok
+    return solve_turnstile("/booking")
+
 # ═══════════════════════════════ CODE EXTRACTION & SITE CALLS ═══════════════════════════════
 BLACKLIST_WORDS = {
     "FOUND", "CODE", "CODES", "VOUCHER", "VOUCHERS", "PROMO", "PROMOS",
@@ -534,9 +565,9 @@ def verify_otp_and_get_booking(s, otp: str):
     return True, st_otp_time, None
 
 
-def attempt_claim_with_upi(s, upi_id: str, st_otp_time: str):
+def attempt_claim_with_upi(uid: int, s, upi_id: str, st_otp_time: str):
     """Returns ('SUCCESS', msg) | ('UPI_DEAD', reason) | ('ERROR', reason)."""
-    token2 = solve_turnstile("/booking")
+    token2 = _get_booking_token_fast(uid)
     if not token2:
         return ("ERROR", "Booking Turnstile solve nahi ho paya.")
 
@@ -754,7 +785,7 @@ def _process_claim_with_available_upis(chat_id: int, uid: int, claim_state: dict
         return
 
     for upi in upis:
-        status, info = attempt_claim_with_upi(s, upi, st_otp_time)
+        status, info = attempt_claim_with_upi(uid, s, upi, st_otp_time)
         if status == "SUCCESS":
             remove_user_upi(uid, upi)
             remaining = len(get_user_upis(uid))
@@ -770,7 +801,6 @@ def _process_claim_with_available_upis(chat_id: int, uid: int, claim_state: dict
             remove_user_upi(uid, upi)
             continue
 
-    # All current UPIs failed or were used
     _set_state(uid, "claim_new_upi", claim_state)
     bot.send_message(chat_id, "Send your new unused UPI")
 
@@ -862,6 +892,7 @@ def handle_text(message):
                 bot.send_message(message.chat.id, f"❌ {html.escape(err or 'OTP send failed')}", reply_markup=autoclaim_menu_kb())
                 return
             _set_state(uid, "claim_otp", {"mobile": mob, "session": sess, "st_otp_time": "34"})
+            _start_background_booking_presolve(uid)
             try:
                 bot.delete_message(message.chat.id, wait_m.message_id)
             except Exception:
@@ -932,7 +963,6 @@ def handle_text(message):
         executor.submit(_retry_new_upi_worker)
         return
 
-    # Default / Check Codes mode: extract codes from any pasted text
     codes = extract_codes_flexible(txt)
     if codes:
         executor.submit(_run_batch_check, message.chat.id, uid, message.from_user.username, codes)
