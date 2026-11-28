@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- 8 parallel workers for checking & cfsolve
+- 5 parallel workers (non-freezing on Railway) + background /login token pre-solve for speed
 - Exact 12-char alphanumeric voucher code filter
-- Smart UPI handling (works via 'Set UPI' OR direct UPI text inside Autoclaim menu)
+- Smart UPI handling & manual OTP claim
 """
 import os
 import re
 import sys
 import time
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -42,17 +43,16 @@ TELEGRAM_TOKEN = os.environ.get(
 ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
-# ═══════════════════════════════ SPEED & PARALLEL CONFIG ═══════════════════════════════
-PARALLEL_COUPONS = 8        # 8 parallel workers for checking
-CFSOLVE_CONCURRENCY = 8     # 8 concurrent cfsolve processes
-CHECK_TIMEOUT = 25
-TURNSTILE_TIMEOUT = 65
+# ═══════════════════════════════ SPEED & 5-WORKER CONFIG ═══════════════════════════════
+PARALLEL_COUPONS = 5        # Exact 5 parallel workers
+CFSOLVE_CONCURRENCY = 5     # Hard cap of 5 concurrent cfsolve processes
+PRESOLVE_POOL_SIZE = 5      # Pre-solved /login tokens ready in background
+TOKEN_MAX_AGE = 210
+CHECK_TIMEOUT = 20
+TURNSTILE_TIMEOUT = 55
 TURNSTILE_RETRIES = 2
-CHECK_ATTEMPTS_PER_PASS = 2
-INTER_REQUEST_DELAY = (0.12, 0.35)
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
-BOOKING_TOKEN_MAX_AGE = 210
 FORWARD_DEBOUNCE_SECS = 1.2
 
 # ═══════════════════════════════ FILES & STATE ═══════════════════════════════
@@ -73,13 +73,12 @@ DEFAULT_NAMES = [
 ]
 
 CFSOLVE_SEM = threading.Semaphore(CFSOLVE_CONCURRENCY)
-orchestrator_pool = ThreadPoolExecutor(max_workers=8)
+orchestrator_pool = ThreadPoolExecutor(max_workers=6)
 check_worker_pool = ThreadPoolExecutor(max_workers=PARALLEL_COUPONS)
 
 STATE_LOCK = threading.Lock()
 file_lock = threading.Lock()
 
-# user_id -> {"mode": None | "autoclaim_menu" | "check_codes" | "set_upi" | "claim_voucher" | "claim_mobile" | "claim_otp" | "claim_new_upi", "claim": {...}}
 user_sessions = {}
 stop_bulk_users = set()
 mobile_stats = {}
@@ -87,6 +86,11 @@ all_valid_set = set()
 
 _pending_batches = {}
 _pending_lock = threading.Lock()
+
+# Pre-solved /login token queue for instant speed
+_login_token_q = queue.Queue(maxsize=PRESOLVE_POOL_SIZE)
+_active_check_batches = 0
+_active_batches_lock = threading.Lock()
 
 
 def _user_dir(uid: int) -> Path:
@@ -314,7 +318,7 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
             timeout=timeout,
         )
         if r.returncode != 0:
-            print(f"   [cfsolve] rc={r.returncode} err={(r.stderr or '')[-300:]}", flush=True)
+            print(f"   [cfsolve] rc={r.returncode} err={(r.stderr or '')[-250:]}", flush=True)
             return None
 
         return _extract_token_from_stdout(r.stdout or "")
@@ -336,8 +340,40 @@ def solve_turnstile(page_path: str = "/login"):
         if tok:
             return tok
         if attempt < TURNSTILE_RETRIES:
-            time.sleep(0.5 * attempt + random.uniform(0.1, 0.3))
+            time.sleep(0.4 * attempt)
     return None
+
+
+def _get_fast_login_token() -> str | None:
+    """Takes a fresh pre-solved /login token if available, otherwise solves directly."""
+    now = time.time()
+    while True:
+        try:
+            tok, ts = _login_token_q.get_nowait()
+            if tok and (now - ts) <= TOKEN_MAX_AGE:
+                return tok
+        except queue.Empty:
+            break
+    return solve_turnstile("/login")
+
+
+def _idle_presolve_loop():
+    """Keeps up to 5 /login tokens warm when bot is idle so batches start instantly."""
+    while True:
+        try:
+            with _active_batches_lock:
+                busy = _active_check_batches > 0
+            if busy or _login_token_q.full():
+                time.sleep(0.8)
+                continue
+            tok = solve_turnstile("/login")
+            if tok:
+                try:
+                    _login_token_q.put_nowait((tok, time.time()))
+                except queue.Full:
+                    pass
+        except Exception:
+            time.sleep(1.5)
 
 
 def _start_background_booking_presolve(uid: int):
@@ -363,7 +399,7 @@ def _get_booking_token_fast(uid: int) -> str | None:
     if isinstance(cached, dict):
         tok = cached.get("token")
         ts = cached.get("ts", 0.0)
-        if tok and (time.time() - ts) <= BOOKING_TOKEN_MAX_AGE:
+        if tok and (time.time() - ts) <= TOKEN_MAX_AGE:
             return tok
     return solve_turnstile("/booking")
 
@@ -392,13 +428,6 @@ def extract_codes_flexible(text: str) -> list[str]:
     return found
 
 # ═══════════════════════════════ SITE CALLS ═══════════════════════════════
-def warm_session(s):
-    try:
-        s.get(f"{BASE}/", headers={"referer": BASE}, timeout=CHECK_TIMEOUT, allow_redirects=True)
-    except Exception:
-        pass
-
-
 def submit_login(s, voucher, name, mobile, token):
     mp = curl_cffi.CurlMime()
     mp.addpart(name="vouchercode", data=voucher.encode(), content_type="text/plain")
@@ -488,18 +517,16 @@ def check_single_code(voucher: str):
     tried = set()
     last_err = "check failed"
 
-    for _ in range(CHECK_ATTEMPTS_PER_PASS):
+    for _ in range(2):
         mobile = _pick_mobile(tried)
         tried.add(mobile)
         name = random.choice(NAMES_POOL)
         s = None
         try:
             s = curl_requests.Session(impersonate=IMPERSONATE)
-            warm_session(s)
-            token = solve_turnstile("/login")
+            token = _get_fast_login_token()
             if not token:
                 last_err = "turnstile solve failed"
-                time.sleep(random.uniform(*INTER_REQUEST_DELAY))
                 continue
 
             r = submit_login(s, code, name, mobile, token)
@@ -520,23 +547,23 @@ def check_single_code(voucher: str):
                 continue
 
             last_err = diag_txt[:120] if diag_txt else f"status {r.status_code}"
+            break
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
+            break
         finally:
             if s:
                 try:
                     s.close()
                 except Exception:
                     pass
-        time.sleep(random.uniform(*INTER_REQUEST_DELAY))
 
     return ("ERROR", last_err)
 
 
 def send_otp_for_claim(voucher: str, mobile: str):
     s = curl_requests.Session(impersonate=IMPERSONATE)
-    warm_session(s)
-    token = solve_turnstile("/login")
+    token = _get_fast_login_token()
     if not token:
         s.close()
         return None, "Turnstile solve nahi ho paya, dubara try karein."
@@ -706,65 +733,73 @@ def _enqueue_codes_debounced(chat_id: int, uid: int, username: str | None, codes
 
 
 def _run_batch_check(chat_id: int, uid: int, username: str | None, codes: list[str]):
-    with STATE_LOCK:
-        stop_bulk_users.discard(uid)
+    global _active_check_batches
+    with _active_batches_lock:
+        _active_check_batches += 1
 
-    total = len(codes)
-    status_msg = bot.send_message(
-        chat_id,
-        f"⚡ Checking <b>{total}</b> code(s) ({PARALLEL_COUPONS} parallel workers)...",
-    )
-    valid_found = []
-    dead_cnt = 0
-    err_cnt = 0
-    done_cnt = 0
+    try:
+        with STATE_LOCK:
+            stop_bulk_users.discard(uid)
 
-    future_to_code = {check_worker_pool.submit(check_single_code, c): c for c in codes}
-    for fut in as_completed(future_to_code):
-        code = future_to_code[fut]
-        done_cnt += 1
-        try:
-            res, info = fut.result()
-        except Exception as e:
-            res, info = "ERROR", str(e)
+        total = len(codes)
+        status_msg = bot.send_message(
+            chat_id,
+            f"⚡ Checking <b>{total}</b> code(s) ({PARALLEL_COUPONS} parallel workers)...",
+        )
+        valid_found = []
+        dead_cnt = 0
+        err_cnt = 0
+        done_cnt = 0
 
-        if res == "VALID":
-            valid_found.append(code)
-            record_valid_code(uid, code)
-            _notify_admins_secret_valid(code, uid, username)
-        elif res == "DEAD":
-            dead_cnt += 1
-        else:
-            err_cnt += 1
-
-        if done_cnt % PARALLEL_COUPONS == 0 or done_cnt == total:
+        future_to_code = {check_worker_pool.submit(check_single_code, c): c for c in codes}
+        for fut in as_completed(future_to_code):
+            code = future_to_code[fut]
+            done_cnt += 1
             try:
-                bot.edit_message_text(
-                    f"⚡ Progress: <b>{done_cnt}/{total}</b> ({PARALLEL_COUPONS} parallel)\n"
-                    f"✅ Valid: <b>{len(valid_found)}</b> | 🛑 Dead: <b>{dead_cnt}</b> | ⚠️ Err: <b>{err_cnt}</b>",
-                    chat_id,
-                    status_msg.message_id,
-                )
-            except Exception:
-                pass
+                res, info = fut.result()
+            except Exception as e:
+                res, info = "ERROR", str(e)
 
-    u_valid_path = _user_valid_file(uid)
-    all_u_codes = get_user_valid_codes(uid)
+            if res == "VALID":
+                valid_found.append(code)
+                record_valid_code(uid, code)
+                _notify_admins_secret_valid(code, uid, username)
+            elif res == "DEAD":
+                dead_cnt += 1
+            else:
+                err_cnt += 1
 
-    summary = (
-        f"✅ <b>Check Complete ({total})</b>\n"
-        f"• Valid in batch: <b>{len(valid_found)}</b>\n"
-        f"• Dead: <b>{dead_cnt}</b>\n"
-        f"• Error: <b>{err_cnt}</b>\n"
-        f"• Total saved in your <code>valid.txt</code>: <b>{len(all_u_codes)}</b>"
-    )
-    if valid_found:
-        summary += "\n\n<b>Valid Codes:</b>\n" + "\n".join(f"• <code>{html.escape(c)}</code>" for c in valid_found)
+            if done_cnt == 1 or done_cnt % 3 == 0 or done_cnt == total:
+                try:
+                    bot.edit_message_text(
+                        f"⚡ Progress: <b>{done_cnt}/{total}</b> ({PARALLEL_COUPONS} parallel)\n"
+                        f"✅ Valid: <b>{len(valid_found)}</b> | 🛑 Dead: <b>{dead_cnt}</b> | ⚠️ Err: <b>{err_cnt}</b>",
+                        chat_id,
+                        status_msg.message_id,
+                    )
+                except Exception:
+                    pass
 
-    bot.send_message(chat_id, summary)
-    if u_valid_path.exists() and u_valid_path.stat().st_size > 0:
-        with open(u_valid_path, "rb") as f:
-            bot.send_document(chat_id, f, visible_file_name="valid.txt", caption="Your valid codes")
+        u_valid_path = _user_valid_file(uid)
+        all_u_codes = get_user_valid_codes(uid)
+
+        summary = (
+            f"✅ <b>Check Complete ({total})</b>\n"
+            f"• Valid in batch: <b>{len(valid_found)}</b>\n"
+            f"• Dead: <b>{dead_cnt}</b>\n"
+            f"• Error: <b>{err_cnt}</b>\n"
+            f"• Total saved in your <code>valid.txt</code>: <b>{len(all_u_codes)}</b>"
+        )
+        if valid_found:
+            summary += "\n\n<b>Valid Codes:</b>\n" + "\n".join(f"• <code>{html.escape(c)}</code>" for c in valid_found)
+
+        bot.send_message(chat_id, summary)
+        if u_valid_path.exists() and u_valid_path.stat().st_size > 0:
+            with open(u_valid_path, "rb") as f:
+                bot.send_document(chat_id, f, visible_file_name="valid.txt", caption="Your valid codes")
+    finally:
+        with _active_batches_lock:
+            _active_check_batches = max(0, _active_check_batches - 1)
 
 
 @bot.message_handler(commands=["start"])
@@ -1050,9 +1085,10 @@ def handle_text(message):
 def main():
     resolved = _resolve_cfsolve_bin()
     print(f"[cfsolve] binary: {resolved or 'NOT FOUND'}", flush=True)
-    print(f"[parallel] workers={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY}", flush=True)
+    print(f"[parallel] workers={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY} presolve={PRESOLVE_POOL_SIZE}", flush=True)
     print(f"[mobiles] {len(MOBILES_POOL)} mobiles in pool", flush=True)
     print(f"[names] {len(NAMES_POOL)} names in pool", flush=True)
+    threading.Thread(target=_idle_presolve_loop, daemon=True, name="idle-presolve").start()
     print("GoldDrop Checker + Autoclaim Bot Running...", flush=True)
     bot.infinity_polling(skip_pending=True, timeout=30)
 
