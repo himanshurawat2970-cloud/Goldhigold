@@ -1,0 +1,2 @@
+curl_cffi>=0.7.0
+pyTelegramBotAPI>=4.14.0
