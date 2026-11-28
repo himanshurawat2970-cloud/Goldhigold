@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.tmp
+all_valid_codes.txt
+user_data/
+combined_valid_export.txt
+.env
