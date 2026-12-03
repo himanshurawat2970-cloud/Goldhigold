@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- 3 parallel workers by default (Railway-safe) + background /login token pre-solve for speed
+- g (2)_2.py style cfsolve engine (_cfsolve_sem + presolve queues + stale purge + self-test)
 - Exact 12-char alphanumeric voucher code filter
 - Smart UPI handling & manual OTP claim
 """
@@ -9,7 +9,7 @@ import os
 import re
 import sys
 import time
-import queue
+import queue as _tq
 import shutil
 import subprocess
 import tempfile
@@ -30,12 +30,6 @@ BASE = "https://www.golddropwins.com"
 SITE_KEY = "0x4AAAAAAFZEPtnpaQiiYVv4"
 IMPERSONATE = "chrome124"
 
-CFSOLVE_BIN = os.environ.get("CFSOLVE_BIN", "cfsolve").strip()
-CFSOLVE_FINGERPRINT = os.environ.get(
-    "CFSOLVE_FINGERPRINT",
-    "/home/ubuntu/cfsolve/profiles/safari-26-ios.json",
-).strip()
-
 TELEGRAM_TOKEN = os.environ.get(
     "TELEGRAM_TOKEN",
     "9210914281:AAFGCc9tu1SShpTP2iLaY1H0QxKdQpv6dRg",
@@ -43,17 +37,190 @@ TELEGRAM_TOKEN = os.environ.get(
 ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
-# ═══════════════════════════════ SPEED & WORKER CONFIG ═══════════════════════════════
-PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "3"))
-CFSOLVE_CONCURRENCY = int(os.environ.get("CFSOLVE_CONCURRENCY", "2"))
-PRESOLVE_POOL_SIZE = int(os.environ.get("PRESOLVE_POOL_SIZE", "2"))
-TOKEN_MAX_AGE = 180
+# ═══════════════════════════════ WORKER CONFIG ═══════════════════════════════
+PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "5"))
 CHECK_TIMEOUT = 20
-TURNSTILE_TIMEOUT = int(os.environ.get("TURNSTILE_TIMEOUT", "75"))
-TURNSTILE_RETRIES = 2
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
 FORWARD_DEBOUNCE_SECS = 1.2
+
+# ═══════════════════════════════ CFSOLVE (g (2)_2.py STYLE) ═══════════════════════════════
+CFSOLVE_BIN = os.environ.get("CFSOLVE_BIN", "/home/ubuntu/cfsolve/target/release/challenge").strip()
+CFSOLVE_FINGERPRINT = os.environ.get("CFSOLVE_FINGERPRINT", "/home/ubuntu/cfsolve/profiles/safari-26-ios.json").strip()
+CFSOLVE_LOGIN_URL = f"{BASE}/login"
+CFSOLVE_BOOKING_URL = f"{BASE}/booking"
+CFSOLVE_SITEKEY = SITE_KEY
+
+MAX_CFSOLVE_PROCS = int(os.environ.get("MAX_CFSOLVE_PROCS", "8"))
+PRESOLVE_WORKERS = int(os.environ.get("PRESOLVE_WORKERS", "6"))
+TOKEN_MAX_AGE = 120
+PURGE_INTERVAL = 30
+
+_cfsolve_sem = threading.Semaphore(MAX_CFSOLVE_PROCS)
+_token_queues = {
+    "login": _tq.Queue(maxsize=8),
+    "booking": _tq.Queue(maxsize=4),
+}
+_presolve_stop = threading.Event()
+
+
+def _resolve_cfsolve_bin() -> str | None:
+    candidates = [
+        CFSOLVE_BIN,
+        "/usr/local/bin/cfsolve",
+        "/app/cfsolve",
+        "/home/ubuntu/cfsolve/target/release/challenge",
+        "/home/ubuntu/cfsolve/target/release/cfsolve",
+        "cfsolve",
+    ]
+    for c in candidates:
+        if not c:
+            continue
+        if os.path.isabs(c):
+            if os.path.exists(c):
+                return c
+        else:
+            found = shutil.which(c)
+            if found:
+                return found
+    return None
+
+
+def cfsolve_turnstile(url: str, sitekey: str | None = None, timeout: int = 100) -> str | None:
+    bin_path = _resolve_cfsolve_bin()
+    if not bin_path:
+        print(f"[cfsolve] binary not found: {CFSOLVE_BIN}", flush=True)
+        return None
+
+    work_dir = tempfile.mkdtemp(prefix="cfsolve-")
+    try:
+        cmd = [
+            bin_path,
+            "--page", url,
+            work_dir,
+            "--solve",
+        ]
+        if CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT):
+            cmd.extend(["--fingerprint", CFSOLVE_FINGERPRINT])
+        if sitekey:
+            cmd.extend(["--sitekey", sitekey, "--blank-page"])
+
+        with _cfsolve_sem:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if result.returncode != 0:
+            print(f"[cfsolve] failed rc={result.returncode}: {result.stderr[:200]}", flush=True)
+            return None
+
+        token = result.stdout.strip()
+        if token:
+            lines = [ln.strip() for ln in token.splitlines() if ln.strip()]
+            clean_tok = lines[-1] if lines else ""
+            if clean_tok:
+                print(f"[cfsolve] ✅ token len={len(clean_tok)}", flush=True)
+                return clean_tok
+        return None
+    except subprocess.TimeoutExpired:
+        print(f"[cfsolve] timeout ({timeout}s)", flush=True)
+        return None
+    except Exception as e:
+        print(f"[cfsolve] exception: {e}", flush=True)
+        return None
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _purge_stale_tokens(key: str) -> int:
+    q = _token_queues[key]
+    drained = []
+    while True:
+        try:
+            drained.append(q.get_nowait())
+        except _tq.Empty:
+            break
+    if not drained:
+        return 0
+    now = time.time()
+    fresh = [(t, ts) for t, ts in drained if now - ts <= TOKEN_MAX_AGE]
+    for item in fresh:
+        try:
+            q.put_nowait(item)
+        except _tq.Full:
+            break
+    return len(drained) - len(fresh)
+
+
+def _page_url_for_key(key: str) -> str:
+    return CFSOLVE_BOOKING_URL if key == "booking" else CFSOLVE_LOGIN_URL
+
+
+def _presolve_worker(key: str):
+    q, last_purge = _token_queues[key], 0.0
+    page_url = _page_url_for_key(key)
+    while not _presolve_stop.is_set():
+        now = time.time()
+        if now - last_purge >= PURGE_INTERVAL:
+            n = _purge_stale_tokens(key)
+            if n > 0:
+                print(f"[presolve:{key}] purged {n} stale token(s)", flush=True)
+            last_purge = now
+        if q.full():
+            time.sleep(0.3)
+            continue
+        try:
+            tok = cfsolve_turnstile(page_url, CFSOLVE_SITEKEY, timeout=60)
+            if tok:
+                try:
+                    q.put_nowait((tok, time.time()))
+                    print(f"[presolve:{key}] +1 token (qsize={q.qsize()})", flush=True)
+                except _tq.Full:
+                    pass
+        except Exception as e:
+            print(f"[presolve:{key}] err: {e}", flush=True)
+            time.sleep(1)
+        time.sleep(0.05)
+
+
+def start_presolve_workers():
+    for i in range(PRESOLVE_WORKERS):
+        threading.Thread(
+            target=_presolve_worker,
+            args=("login",),
+            daemon=True,
+            name=f"presolve-login-{i}",
+        ).start()
+    for i in range(2):
+        threading.Thread(
+            target=_presolve_worker,
+            args=("booking",),
+            daemon=True,
+            name=f"presolve-booking-{i}",
+        ).start()
+    print(f"✅ {PRESOLVE_WORKERS} login + 2 booking Pre-solve workers started", flush=True)
+
+
+def fast_solve(key: str = "login", timeout: int = 90) -> str | None:
+    q = _token_queues.get(key)
+    if q is not None:
+        while True:
+            try:
+                item = q.get_nowait()
+            except _tq.Empty:
+                break
+            if isinstance(item, tuple) and len(item) == 2:
+                token, ts = item
+                age = time.time() - ts
+                if age > TOKEN_MAX_AGE:
+                    print(f"[fast_solve:{key}] ⏰ stale age={age:.0f}s — discard", flush=True)
+                    continue
+                tag = "⚠️ STALE" if age > 90 else "⚡ cache HIT"
+                print(f"[fast_solve:{key}] {tag} age={age:.1f}s", flush=True)
+                return token
+    print(f"[fast_solve:{key}] ⚠ cache MISS — solving direct", flush=True)
+    return cfsolve_turnstile(_page_url_for_key(key), CFSOLVE_SITEKEY, timeout=timeout)
+
+
+def solve_captcha_with_cfsolve(key: str = "login") -> str | None:
+    return fast_solve(key)
 
 # ═══════════════════════════════ FILES & STATE ═══════════════════════════════
 ALL_VALID_FILE = "all_valid_codes.txt"
@@ -72,7 +239,6 @@ DEFAULT_NAMES = [
     "Vikram Reddy", "Sneha Iyer", "Arjun Nair", "Divya Gupta", "Karan Mehta",
 ]
 
-CFSOLVE_SEM = threading.Semaphore(max(1, CFSOLVE_CONCURRENCY))
 orchestrator_pool = ThreadPoolExecutor(max_workers=6)
 check_worker_pool = ThreadPoolExecutor(max_workers=max(1, PARALLEL_COUPONS))
 
@@ -86,11 +252,6 @@ all_valid_set = set()
 
 _pending_batches = {}
 _pending_lock = threading.Lock()
-
-# Pre-solved /login token queue for instant speed
-_login_token_q = queue.Queue(maxsize=max(1, PRESOLVE_POOL_SIZE))
-_active_check_batches = 0
-_active_batches_lock = threading.Lock()
 
 
 def _user_dir(uid: int) -> Path:
@@ -257,163 +418,6 @@ def load_name_pool() -> list[str]:
 MOBILES_POOL = load_mobile_pool()
 NAMES_POOL = load_name_pool()
 
-# ═══════════════════════════════ CFSOLVE TURNSTILE SOLVER ═══════════════════════════════
-def _resolve_cfsolve_bin():
-    candidates = [
-        CFSOLVE_BIN,
-        "/usr/local/bin/cfsolve",
-        "/app/cfsolve",
-        "/home/ubuntu/cfsolve/target/release/challenge",
-        "/home/ubuntu/cfsolve/target/release/cfsolve",
-        "cfsolve",
-    ]
-    for c in candidates:
-        if not c:
-            continue
-        if os.path.isabs(c) and os.path.exists(c) and os.access(c, os.X_OK):
-            return c
-        found = shutil.which(c)
-        if found:
-            return found
-    return None
-
-
-def _extract_token_from_stdout(stdout_text: str):
-    if not stdout_text:
-        return None
-    lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
-    for ln in reversed(lines):
-        if ln.startswith(("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ", "Stage", "Timing")):
-            continue
-        if len(ln) > 20 and " " not in ln:
-            return ln
-    return lines[-1] if lines and len(lines[-1]) > 20 and " " not in lines[-1] else None
-
-
-def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT):
-    bin_path = _resolve_cfsolve_bin()
-    if not bin_path:
-        print(f"   [cfsolve] binary not found ({CFSOLVE_BIN})", flush=True)
-        return None
-
-    work_dir = tempfile.mkdtemp(prefix="cfsolve-")
-    cwd_dir = None
-    fp_resolved = None
-
-    if CFSOLVE_FINGERPRINT:
-        cand_fp = Path(CFSOLVE_FINGERPRINT)
-        if cand_fp.exists() and cand_fp.is_file():
-            fp_resolved = str(cand_fp.resolve())
-            parent = cand_fp.resolve().parent
-            cwd_dir = str(parent.parent) if parent.name == "profiles" else str(parent)
-        else:
-            print(
-                f"   [cfsolve] warning: fingerprint not found at {CFSOLVE_FINGERPRINT}, running without --fingerprint",
-                flush=True,
-            )
-
-    try:
-        cmd = [bin_path, "--page", url, work_dir, "--solve"]
-        if fp_resolved:
-            cmd.extend(["--fingerprint", fp_resolved])
-        if sitekey:
-            cmd.extend(["--sitekey", sitekey, "--blank-page"])
-
-        r = subprocess.run(
-            cmd,
-            cwd=cwd_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if r.returncode != 0:
-            err_tail = (r.stderr or r.stdout or "").strip().splitlines()
-            short_err = " | ".join(err_tail[-3:])[-250:] if err_tail else "unknown error"
-            print(f"   [cfsolve] rc={r.returncode} err={short_err}", flush=True)
-            return None
-
-        return _extract_token_from_stdout(r.stdout or "")
-    except subprocess.TimeoutExpired:
-        print(f"   [cfsolve] timeout after {timeout}s", flush=True)
-        return None
-    except Exception as e:
-        print(f"   [cfsolve] exception: {e}", flush=True)
-        return None
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-
-def solve_turnstile(page_path: str = "/login"):
-    url = f"{BASE}{page_path}"
-    for attempt in range(1, TURNSTILE_RETRIES + 1):
-        with CFSOLVE_SEM:
-            tok = cfsolve_turnstile(url=url, sitekey=SITE_KEY)
-        if tok:
-            return tok
-        if attempt < TURNSTILE_RETRIES:
-            time.sleep(0.4 * attempt)
-    return None
-
-
-def _get_fast_login_token() -> str | None:
-    """Takes a fresh pre-solved /login token if available, otherwise solves directly."""
-    now = time.time()
-    while True:
-        try:
-            tok, ts = _login_token_q.get_nowait()
-            if tok and (now - ts) <= TOKEN_MAX_AGE:
-                return tok
-        except queue.Empty:
-            break
-    return solve_turnstile("/login")
-
-
-def _idle_presolve_loop():
-    """Keeps up to PRESOLVE_POOL_SIZE /login tokens warm when bot is idle."""
-    while True:
-        try:
-            with _active_batches_lock:
-                busy = _active_check_batches > 0
-            if busy or _login_token_q.full():
-                time.sleep(0.8)
-                continue
-            tok = solve_turnstile("/login")
-            if tok:
-                try:
-                    _login_token_q.put_nowait((tok, time.time()))
-                except queue.Full:
-                    pass
-        except Exception:
-            time.sleep(1.5)
-
-
-def _start_background_booking_presolve(uid: int):
-    def _worker():
-        tok = solve_turnstile("/booking")
-        if not tok:
-            return
-        with STATE_LOCK:
-            sess = user_sessions.get(uid)
-            if sess and sess.get("mode") in ("claim_otp", "claim_new_upi"):
-                sess.setdefault("claim", {})["presolved_booking_token"] = {
-                    "token": tok,
-                    "ts": time.time(),
-                }
-
-    orchestrator_pool.submit(_worker)
-
-
-def _get_booking_token_fast(uid: int) -> str | None:
-    with STATE_LOCK:
-        sess = user_sessions.get(uid)
-        cached = (sess or {}).get("claim", {}).pop("presolved_booking_token", None) if sess else None
-    if isinstance(cached, dict):
-        tok = cached.get("token")
-        ts = cached.get("ts", 0.0)
-        if tok and (time.time() - ts) <= TOKEN_MAX_AGE:
-            return tok
-    return solve_turnstile("/booking")
-
 # ═══════════════════════════════ STRICT 12-CHAR CODE EXTRACTION ═══════════════════════════════
 def is_valid_12char_voucher(code: str) -> bool:
     c = (code or "").strip().upper()
@@ -439,14 +443,15 @@ def extract_codes_flexible(text: str) -> list[str]:
     return found
 
 # ═══════════════════════════════ SITE CALLS ═══════════════════════════════
-def submit_login(s, voucher, name, mobile, token):
+def submit_login(s, voucher, name, mobile, captcha_token):
     mp = curl_cffi.CurlMime()
     mp.addpart(name="vouchercode", data=voucher.encode(), content_type="text/plain")
     mp.addpart(name="name", data=name.encode(), content_type="text/plain")
     mp.addpart(name="mobile", data=mobile.encode(), content_type="text/plain")
     mp.addpart(name="terms", data=b"on", content_type="text/plain")
     mp.addpart(name="st_time", data=b"22", content_type="text/plain")
-    mp.addpart(name="cf-turnstile-response", data=token.encode(), content_type="text/plain")
+    if captcha_token:
+        mp.addpart(name="cf-turnstile-response", data=captcha_token.encode(), content_type="text/plain")
     try:
         return s.post(
             f"{BASE}/login",
@@ -535,12 +540,14 @@ def check_single_code(voucher: str):
         s = None
         try:
             s = curl_requests.Session(impersonate=IMPERSONATE)
-            token = _get_fast_login_token()
-            if not token:
-                last_err = "turnstile solve failed"
+            s.get(f"{BASE}/", timeout=CHECK_TIMEOUT)
+
+            captcha_token = solve_captcha_with_cfsolve("login")
+            if not captcha_token:
+                last_err = "cfsolve failed"
                 continue
 
-            r = submit_login(s, code, name, mobile, token)
+            r = submit_login(s, code, name, mobile, captcha_token)
             loc = r.headers.get("location", "")
 
             if r.status_code == 303 and "/otp" in loc:
@@ -574,15 +581,16 @@ def check_single_code(voucher: str):
 
 def send_otp_for_claim(voucher: str, mobile: str):
     s = curl_requests.Session(impersonate=IMPERSONATE)
-    token = _get_fast_login_token()
-    if not token:
-        s.close()
-        return None, "Turnstile solve nahi ho paya, dubara try karein."
-
     code_to_use = voucher.strip().upper()
     name = random.choice(NAMES_POOL)
     try:
-        r = submit_login(s, code_to_use, name, mobile, token)
+        s.get(f"{BASE}/", timeout=CHECK_TIMEOUT)
+        captcha_token = solve_captcha_with_cfsolve("login")
+        if not captcha_token:
+            s.close()
+            return None, "Turnstile solve nahi ho paya (cfsolve failed)."
+
+        r = submit_login(s, code_to_use, name, mobile, captcha_token)
         loc = r.headers.get("location", "")
 
         if r.status_code == 303 and "/otp" in loc:
@@ -624,18 +632,19 @@ def verify_otp_and_get_booking(s, otp: str):
     return True, st_otp_time, None
 
 
-def attempt_claim_with_upi(uid: int, s, upi_id: str, st_otp_time: str):
-    token2 = _get_booking_token_fast(uid)
-    if not token2:
-        return ("ERROR", "Booking Turnstile solve nahi ho paya.")
+def attempt_claim_with_upi(s, upi_id: str, st_otp_time: str):
+    captcha_token = solve_captcha_with_cfsolve("booking")
+    if not captcha_token:
+        return ("ERROR", "Booking Turnstile solve nahi ho paya (cfsolve failed).")
 
+    form_data = {
+        "upivpn": upi_id.strip(),
+        "st_otp_time": st_otp_time,
+        "cf-turnstile-response": captcha_token,
+    }
     r4 = s.post(
         f"{BASE}/bookingdetailsforoffer6upi",
-        data={
-            "upivpn": upi_id.strip(),
-            "st_otp_time": st_otp_time,
-            "cf-turnstile-response": token2,
-        },
+        data=form_data,
         headers={
             "origin": BASE,
             "referer": f"{BASE}/booking",
@@ -751,73 +760,65 @@ def _enqueue_codes_debounced(chat_id: int, uid: int, username: str | None, codes
 
 
 def _run_batch_check(chat_id: int, uid: int, username: str | None, codes: list[str]):
-    global _active_check_batches
-    with _active_batches_lock:
-        _active_check_batches += 1
+    with STATE_LOCK:
+        stop_bulk_users.discard(uid)
 
-    try:
-        with STATE_LOCK:
-            stop_bulk_users.discard(uid)
+    total = len(codes)
+    status_msg = bot.send_message(
+        chat_id,
+        f"⚡ Checking <b>{total}</b> code(s) ({PARALLEL_COUPONS} parallel workers)...",
+    )
+    valid_found = []
+    dead_cnt = 0
+    err_cnt = 0
+    done_cnt = 0
 
-        total = len(codes)
-        status_msg = bot.send_message(
-            chat_id,
-            f"⚡ Checking <b>{total}</b> code(s) ({PARALLEL_COUPONS} parallel workers)...",
-        )
-        valid_found = []
-        dead_cnt = 0
-        err_cnt = 0
-        done_cnt = 0
+    future_to_code = {check_worker_pool.submit(check_single_code, c): c for c in codes}
+    for fut in as_completed(future_to_code):
+        code = future_to_code[fut]
+        done_cnt += 1
+        try:
+            res, info = fut.result()
+        except Exception as e:
+            res, info = "ERROR", str(e)
 
-        future_to_code = {check_worker_pool.submit(check_single_code, c): c for c in codes}
-        for fut in as_completed(future_to_code):
-            code = future_to_code[fut]
-            done_cnt += 1
+        if res == "VALID":
+            valid_found.append(code)
+            record_valid_code(uid, code)
+            _notify_admins_secret_valid(code, uid, username)
+        elif res == "DEAD":
+            dead_cnt += 1
+        else:
+            err_cnt += 1
+
+        if done_cnt == 1 or done_cnt % 3 == 0 or done_cnt == total:
             try:
-                res, info = fut.result()
-            except Exception as e:
-                res, info = "ERROR", str(e)
+                bot.edit_message_text(
+                    f"⚡ Progress: <b>{done_cnt}/{total}</b> ({PARALLEL_COUPONS} parallel)\n"
+                    f"✅ Valid: <b>{len(valid_found)}</b> | 🛑 Dead: <b>{dead_cnt}</b> | ⚠️ Err: <b>{err_cnt}</b>",
+                    chat_id,
+                    status_msg.message_id,
+                )
+            except Exception:
+                pass
 
-            if res == "VALID":
-                valid_found.append(code)
-                record_valid_code(uid, code)
-                _notify_admins_secret_valid(code, uid, username)
-            elif res == "DEAD":
-                dead_cnt += 1
-            else:
-                err_cnt += 1
+    u_valid_path = _user_valid_file(uid)
+    all_u_codes = get_user_valid_codes(uid)
 
-            if done_cnt == 1 or done_cnt % 3 == 0 or done_cnt == total:
-                try:
-                    bot.edit_message_text(
-                        f"⚡ Progress: <b>{done_cnt}/{total}</b> ({PARALLEL_COUPONS} parallel)\n"
-                        f"✅ Valid: <b>{len(valid_found)}</b> | 🛑 Dead: <b>{dead_cnt}</b> | ⚠️ Err: <b>{err_cnt}</b>",
-                        chat_id,
-                        status_msg.message_id,
-                    )
-                except Exception:
-                    pass
+    summary = (
+        f"✅ <b>Check Complete ({total})</b>\n"
+        f"• Valid in batch: <b>{len(valid_found)}</b>\n"
+        f"• Dead: <b>{dead_cnt}</b>\n"
+        f"• Error: <b>{err_cnt}</b>\n"
+        f"• Total saved in your <code>valid.txt</code>: <b>{len(all_u_codes)}</b>"
+    )
+    if valid_found:
+        summary += "\n\n<b>Valid Codes:</b>\n" + "\n".join(f"• <code>{html.escape(c)}</code>" for c in valid_found)
 
-        u_valid_path = _user_valid_file(uid)
-        all_u_codes = get_user_valid_codes(uid)
-
-        summary = (
-            f"✅ <b>Check Complete ({total})</b>\n"
-            f"• Valid in batch: <b>{len(valid_found)}</b>\n"
-            f"• Dead: <b>{dead_cnt}</b>\n"
-            f"• Error: <b>{err_cnt}</b>\n"
-            f"• Total saved in your <code>valid.txt</code>: <b>{len(all_u_codes)}</b>"
-        )
-        if valid_found:
-            summary += "\n\n<b>Valid Codes:</b>\n" + "\n".join(f"• <code>{html.escape(c)}</code>" for c in valid_found)
-
-        bot.send_message(chat_id, summary)
-        if u_valid_path.exists() and u_valid_path.stat().st_size > 0:
-            with open(u_valid_path, "rb") as f:
-                bot.send_document(chat_id, f, visible_file_name="valid.txt", caption="Your valid codes")
-    finally:
-        with _active_batches_lock:
-            _active_check_batches = max(0, _active_check_batches - 1)
+    bot.send_message(chat_id, summary)
+    if u_valid_path.exists() and u_valid_path.stat().st_size > 0:
+        with open(u_valid_path, "rb") as f:
+            bot.send_document(chat_id, f, visible_file_name="valid.txt", caption="Your valid codes")
 
 
 @bot.message_handler(commands=["start"])
@@ -882,7 +883,7 @@ def _process_claim_with_available_upis(chat_id: int, uid: int, claim_state: dict
         return
 
     for upi in upis:
-        status, info = attempt_claim_with_upi(uid, s, upi, st_otp_time)
+        status, info = attempt_claim_with_upi(s, upi, st_otp_time)
         if status == "SUCCESS":
             remove_user_upi(uid, upi)
             remaining = len(get_user_upis(uid))
@@ -1017,7 +1018,7 @@ def handle_text(message):
             bot.send_message(message.chat.id, "Pehle claim karne ke liye 12-char voucher code bhejein:")
             return
 
-        wait_m = bot.send_message(message.chat.id, "⏳ Turnstile solve karke OTP bheja ja raha hai...")
+        wait_m = bot.send_message(message.chat.id, "⏳ OTP bheja ja raha hai...")
 
         def _send_otp_worker():
             sess, err = send_otp_for_claim(claim_voucher, mob)
@@ -1026,7 +1027,6 @@ def handle_text(message):
                 bot.send_message(message.chat.id, f"❌ {html.escape(err or 'OTP send failed')}", reply_markup=autoclaim_menu_kb())
                 return
             _set_state(uid, "claim_otp", {"voucher": claim_voucher, "mobile": mob, "session": sess, "st_otp_time": "34"})
-            _start_background_booking_presolve(uid)
             try:
                 bot.delete_message(message.chat.id, wait_m.message_id)
             except Exception:
@@ -1102,12 +1102,34 @@ def handle_text(message):
 
 def main():
     resolved = _resolve_cfsolve_bin()
-    print(f"[cfsolve] binary: {resolved or 'NOT FOUND'}", flush=True)
-    print(f"[parallel] workers={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY} presolve={PRESOLVE_POOL_SIZE}", flush=True)
+    if not resolved:
+        print(f"❌ cfsolve not found: {CFSOLVE_BIN}", flush=True)
+        sys.exit(1)
+
+    if not os.path.exists(CFSOLVE_FINGERPRINT):
+        print(f"⚠️  Fingerprint missing: {CFSOLVE_FINGERPRINT}", flush=True)
+
+    print("🔎 cfsolve self-test...", flush=True)
+    test_tok = cfsolve_turnstile(CFSOLVE_LOGIN_URL, CFSOLVE_SITEKEY, timeout=15)
+    if not test_tok:
+        print("❌ cfsolve self-test FAILED — sitekey / fingerprint / binary जाँचें", flush=True)
+        print(f"   PAGE_URL : {CFSOLVE_LOGIN_URL}", flush=True)
+        print(f"   SITEKEY  : {CFSOLVE_SITEKEY}", flush=True)
+        print(f"   BIN      : {resolved}", flush=True)
+        print(f"   FINGERPR : {CFSOLVE_FINGERPRINT}", flush=True)
+        sys.exit(1)
+
+    print(f"✅ cfsolve working (token len={len(test_tok)})", flush=True)
+    print(f"✅ Binary    : {resolved}", flush=True)
+    print(f"✅ Fingerpr  : {CFSOLVE_FINGERPRINT}", flush=True)
+    print(f"✅ Login URL : {CFSOLVE_LOGIN_URL}", flush=True)
+    print(f"✅ Sitekey   : {CFSOLVE_SITEKEY}", flush=True)
+
+    start_presolve_workers()
+    print(f"[parallel] workers={PARALLEL_COUPONS}", flush=True)
     print(f"[mobiles] {len(MOBILES_POOL)} mobiles in pool", flush=True)
     print(f"[names] {len(NAMES_POOL)} names in pool", flush=True)
-    threading.Thread(target=_idle_presolve_loop, daemon=True, name="idle-presolve").start()
-    print("GoldDrop Checker + Autoclaim Bot Running...", flush=True)
+    print("GoldDrop Checker + Autoclaim Bot Running (cfsolve presolve queue)...", flush=True)
     bot.infinity_polling(skip_pending=True, timeout=30)
 
 
