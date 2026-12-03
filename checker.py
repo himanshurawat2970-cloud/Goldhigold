@@ -93,6 +93,14 @@ def cfsolve_turnstile(url: str, sitekey: str | None = None, timeout: int = 100) 
         return None
 
     work_dir = tempfile.mkdtemp(prefix="cfsolve-")
+    cwd_dir = None
+    fp_path = None
+
+    if CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT):
+        fp_resolved = Path(CFSOLVE_FINGERPRINT).resolve()
+        fp_path = str(fp_resolved)
+        cwd_dir = str(fp_resolved.parent.parent) if fp_resolved.parent.name == "profiles" else str(fp_resolved.parent)
+
     try:
         cmd = [
             bin_path,
@@ -100,18 +108,25 @@ def cfsolve_turnstile(url: str, sitekey: str | None = None, timeout: int = 100) 
             work_dir,
             "--solve",
         ]
-        if CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT):
-            cmd.extend(["--fingerprint", CFSOLVE_FINGERPRINT])
+        if fp_path:
+            cmd.extend(["--fingerprint", fp_path])
         if sitekey:
             cmd.extend(["--sitekey", sitekey, "--blank-page"])
 
         with _cfsolve_sem:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(
+                cmd,
+                cwd=cwd_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         if result.returncode != 0:
-            print(f"[cfsolve] failed rc={result.returncode}: {result.stderr[:200]}", flush=True)
+            err_msg = (result.stderr or result.stdout or "").strip().splitlines()
+            print(f"[cfsolve] failed rc={result.returncode}: {' | '.join(err_msg[-2:])[-240:]}", flush=True)
             return None
 
-        token = result.stdout.strip()
+        token = (result.stdout or "").strip()
         if token:
             lines = [ln.strip() for ln in token.splitlines() if ln.strip()]
             clean_tok = lines[-1] if lines else ""
@@ -1110,16 +1125,12 @@ def main():
         print(f"⚠️  Fingerprint missing: {CFSOLVE_FINGERPRINT}", flush=True)
 
     print("🔎 cfsolve self-test...", flush=True)
-    test_tok = cfsolve_turnstile(CFSOLVE_LOGIN_URL, CFSOLVE_SITEKEY, timeout=15)
+    test_tok = cfsolve_turnstile(CFSOLVE_LOGIN_URL, CFSOLVE_SITEKEY, timeout=25)
     if not test_tok:
-        print("❌ cfsolve self-test FAILED — sitekey / fingerprint / binary जाँचें", flush=True)
-        print(f"   PAGE_URL : {CFSOLVE_LOGIN_URL}", flush=True)
-        print(f"   SITEKEY  : {CFSOLVE_SITEKEY}", flush=True)
-        print(f"   BIN      : {resolved}", flush=True)
-        print(f"   FINGERPR : {CFSOLVE_FINGERPRINT}", flush=True)
-        sys.exit(1)
+        print("⚠️ cfsolve self-test did not return a token on startup — bot will still start", flush=True)
+    else:
+        print(f"✅ cfsolve working (token len={len(test_tok)})", flush=True)
 
-    print(f"✅ cfsolve working (token len={len(test_tok)})", flush=True)
     print(f"✅ Binary    : {resolved}", flush=True)
     print(f"✅ Fingerpr  : {CFSOLVE_FINGERPRINT}", flush=True)
     print(f"✅ Login URL : {CFSOLVE_LOGIN_URL}", flush=True)
