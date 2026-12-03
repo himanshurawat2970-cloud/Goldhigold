@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- 5 parallel workers (non-freezing on Railway) + background /login token pre-solve for speed
+- 3 parallel workers by default (Railway-safe) + background /login token pre-solve for speed
 - Exact 12-char alphanumeric voucher code filter
 - Smart UPI handling & manual OTP claim
 """
@@ -43,13 +43,13 @@ TELEGRAM_TOKEN = os.environ.get(
 ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
-# ═══════════════════════════════ SPEED & 5-WORKER CONFIG ═══════════════════════════════
-PARALLEL_COUPONS = 5        # Exact 5 parallel workers
-CFSOLVE_CONCURRENCY = 5     # Hard cap of 5 concurrent cfsolve processes
-PRESOLVE_POOL_SIZE = 5      # Pre-solved /login tokens ready in background
-TOKEN_MAX_AGE = 180         # Keep tokens fresh relative to page/challenge lifecycle
+# ═══════════════════════════════ SPEED & WORKER CONFIG ═══════════════════════════════
+PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "3"))
+CFSOLVE_CONCURRENCY = int(os.environ.get("CFSOLVE_CONCURRENCY", "2"))
+PRESOLVE_POOL_SIZE = int(os.environ.get("PRESOLVE_POOL_SIZE", "2"))
+TOKEN_MAX_AGE = 180
 CHECK_TIMEOUT = 20
-TURNSTILE_TIMEOUT = 55
+TURNSTILE_TIMEOUT = int(os.environ.get("TURNSTILE_TIMEOUT", "75"))
 TURNSTILE_RETRIES = 2
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
@@ -72,9 +72,9 @@ DEFAULT_NAMES = [
     "Vikram Reddy", "Sneha Iyer", "Arjun Nair", "Divya Gupta", "Karan Mehta",
 ]
 
-CFSOLVE_SEM = threading.Semaphore(CFSOLVE_CONCURRENCY)
+CFSOLVE_SEM = threading.Semaphore(max(1, CFSOLVE_CONCURRENCY))
 orchestrator_pool = ThreadPoolExecutor(max_workers=6)
-check_worker_pool = ThreadPoolExecutor(max_workers=PARALLEL_COUPONS)
+check_worker_pool = ThreadPoolExecutor(max_workers=max(1, PARALLEL_COUPONS))
 
 STATE_LOCK = threading.Lock()
 file_lock = threading.Lock()
@@ -88,7 +88,7 @@ _pending_batches = {}
 _pending_lock = threading.Lock()
 
 # Pre-solved /login token queue for instant speed
-_login_token_q = queue.Queue(maxsize=PRESOLVE_POOL_SIZE)
+_login_token_q = queue.Queue(maxsize=max(1, PRESOLVE_POOL_SIZE))
 _active_check_batches = 0
 _active_batches_lock = threading.Lock()
 
@@ -293,20 +293,29 @@ def _extract_token_from_stdout(stdout_text: str):
 def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT):
     bin_path = _resolve_cfsolve_bin()
     if not bin_path:
-        print(f"   [cfsolve] ❌ binary not found ({CFSOLVE_BIN})", flush=True)
+        print(f"   [cfsolve] binary not found ({CFSOLVE_BIN})", flush=True)
         return None
 
     work_dir = tempfile.mkdtemp(prefix="cfsolve-")
     cwd_dir = None
-    has_fp = bool(CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT))
-    if has_fp:
-        fp_path = Path(CFSOLVE_FINGERPRINT).resolve()
-        cwd_dir = str(fp_path.parent.parent) if fp_path.parent.name == "profiles" else str(fp_path.parent)
+    fp_resolved = None
+
+    if CFSOLVE_FINGERPRINT:
+        cand_fp = Path(CFSOLVE_FINGERPRINT)
+        if cand_fp.exists() and cand_fp.is_file():
+            fp_resolved = str(cand_fp.resolve())
+            parent = cand_fp.resolve().parent
+            cwd_dir = str(parent.parent) if parent.name == "profiles" else str(parent)
+        else:
+            print(
+                f"   [cfsolve] warning: fingerprint not found at {CFSOLVE_FINGERPRINT}, running without --fingerprint",
+                flush=True,
+            )
 
     try:
         cmd = [bin_path, "--page", url, work_dir, "--solve"]
-        if has_fp:
-            cmd.extend(["--fingerprint", CFSOLVE_FINGERPRINT])
+        if fp_resolved:
+            cmd.extend(["--fingerprint", fp_resolved])
         if sitekey:
             cmd.extend(["--sitekey", sitekey, "--blank-page"])
 
@@ -318,15 +327,17 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
             timeout=timeout,
         )
         if r.returncode != 0:
-            print(f"   [cfsolve] rc={r.returncode} err={(r.stderr or '')[-250:]}", flush=True)
+            err_tail = (r.stderr or r.stdout or "").strip().splitlines()
+            short_err = " | ".join(err_tail[-3:])[-250:] if err_tail else "unknown error"
+            print(f"   [cfsolve] rc={r.returncode} err={short_err}", flush=True)
             return None
 
         return _extract_token_from_stdout(r.stdout or "")
     except subprocess.TimeoutExpired:
-        print(f"   [cfsolve] timeout {timeout}s", flush=True)
+        print(f"   [cfsolve] timeout after {timeout}s", flush=True)
         return None
     except Exception as e:
-        print(f"   [cfsolve] error: {e}", flush=True)
+        print(f"   [cfsolve] exception: {e}", flush=True)
         return None
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
