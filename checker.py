@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- 5 parallel workers + background /login token pre-solve for speed
-- Synced with updated cfsolve Rust engine (multi-session / solver mode support, fresh build/cache handling, accurate timing)
-- Exact 12-char alphanumeric voucher code filter
-- Smart UPI handling & manual OTP claim
+- Fixed for Railway deploy & updated cfsolve engine:
+  * Auto-fallback when full "cloudflare-challenge" / "cfChlOut" triggers (retries without --blank-page & supports cf_clearance cookie extraction)
+  * Railway-safe default concurrency (env-configurable, default 2) & higher solve timeout (80s) to prevent interaction POST failures
+  * Fresh build/cache isolation & token age management
+  * Exact 12-char alphanumeric voucher code filter + Smart UPI & manual OTP claim
 """
 import os
 import re
@@ -37,6 +38,8 @@ CFSOLVE_FINGERPRINT = os.environ.get(
     "/home/ubuntu/cfsolve/profiles/safari-26-ios.json",
 ).strip()
 CFSOLVE_EXTRA_ARGS = os.environ.get("CFSOLVE_EXTRA_ARGS", "").strip()
+# Set CFSOLVE_USE_BLANK_PAGE=0 if golddropwins always serves full cloudflare-challenge on Railway IP
+CFSOLVE_USE_BLANK_PAGE = os.environ.get("CFSOLVE_USE_BLANK_PAGE", "auto").strip().lower()
 
 TELEGRAM_TOKEN = os.environ.get(
     "TELEGRAM_TOKEN",
@@ -45,13 +48,14 @@ TELEGRAM_TOKEN = os.environ.get(
 ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
-# ═══════════════════════════════ SPEED & 5-WORKER CONFIG ═══════════════════════════════
-PARALLEL_COUPONS = 5        # Exact 5 parallel workers
-CFSOLVE_CONCURRENCY = 5     # Hard cap of 5 concurrent cfsolve processes
-PRESOLVE_POOL_SIZE = 5      # Pre-solved /login tokens ready in background
-TOKEN_MAX_AGE = 150         # Keep tokens ultra-fresh (cfsolve v2.2+ strict build/timing window)
-CHECK_TIMEOUT = 20
-TURNSTILE_TIMEOUT = 55
+# ═══════════════════════════════ RAILWAY-SAFE SPEED & WORKER CONFIG ═══════════════════════════════
+# Default 2 on Railway to avoid CPU jitter during interaction POST; override via env if on 8GB VPS
+PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "3"))
+CFSOLVE_CONCURRENCY = int(os.environ.get("CFSOLVE_CONCURRENCY", "2"))
+PRESOLVE_POOL_SIZE = int(os.environ.get("PRESOLVE_POOL_SIZE", "3"))
+TOKEN_MAX_AGE = 140
+CHECK_TIMEOUT = 25
+TURNSTILE_TIMEOUT = int(os.environ.get("TURNSTILE_TIMEOUT", "85"))
 TURNSTILE_RETRIES = 2
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
@@ -89,7 +93,7 @@ all_valid_set = set()
 _pending_batches = {}
 _pending_lock = threading.Lock()
 
-# Pre-solved /login token queue for instant speed
+# Pre-solved /login bundles: {"token": str, "cf_clearance": str|None, "user_agent": str|None}
 _login_token_q = queue.Queue(maxsize=PRESOLVE_POOL_SIZE)
 _active_check_batches = 0
 _active_batches_lock = threading.Lock()
@@ -259,8 +263,11 @@ def load_name_pool() -> list[str]:
 MOBILES_POOL = load_mobile_pool()
 NAMES_POOL = load_name_pool()
 
-# ═══════════════════════════════ CFSOLVE TURNSTILE SOLVER ═══════════════════════════════
+# ═══════════════════════════════ CFSOLVE TURNSTILE + CLEARANCE SOLVER ═══════════════════════════════
 _CFSOLVE_HELP_CACHE = None
+# Adaptive flag: if full cloudflare-challenge is detected on this IP, skip --blank-page automatically
+_FULL_CHALLENGE_DETECTED = (CFSOLVE_USE_BLANK_PAGE in ("0", "false", "no"))
+_MODE_LOCK = threading.Lock()
 
 
 def _resolve_cfsolve_bin():
@@ -295,41 +302,69 @@ def _get_cfsolve_help(bin_path: str) -> str:
     return _CFSOLVE_HELP_CACHE
 
 
-def _extract_token_from_stdout(stdout_text: str):
-    if not stdout_text:
+def _parse_cfsolve_output(stdout_text: str, work_dir: str) -> dict | None:
+    """Extracts Turnstile token and any cf_clearance / user-agent produced by cfsolve."""
+    token = None
+    cf_clearance = None
+    user_agent = None
+
+    if stdout_text:
+        for ln in reversed(stdout_text.splitlines()):
+            s = ln.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    obj = json.loads(s)
+                    tok = obj.get("token") or obj.get("cf_turnstile_response") or obj.get("response")
+                    if isinstance(tok, str) and len(tok) > 20:
+                        token = tok.strip()
+                    clr = obj.get("cf_clearance") or obj.get("clearance")
+                    if isinstance(clr, str) and clr.strip():
+                        cf_clearance = clr.strip()
+                    ua = obj.get("user_agent") or obj.get("ua")
+                    if isinstance(ua, str) and ua.strip():
+                        user_agent = ua.strip()
+                    if token:
+                        break
+                except Exception:
+                    pass
+
+        if not token:
+            lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+            for ln in reversed(lines):
+                if ln.startswith(("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ", "Session", "Challenge")):
+                    continue
+                m_clr = re.search(r"cf_clearance\s*[:=]\s*([A-Za-z0-9._-]+)", ln)
+                if m_clr:
+                    cf_clearance = m_clr.group(1)
+                m_tok = re.search(r"(?:token|response)\s*[:=]\s*([A-Za-z0-9._-]{30,})", ln, re.I)
+                if m_tok:
+                    token = m_tok.group(1)
+                    break
+                if len(ln) > 30 and " " not in ln and not ln.startswith("{"):
+                    token = ln
+                    break
+
+    # Also check if cfsolve saved cookies/clearance inside work_dir
+    try:
+        for f in Path(work_dir).glob("*.json"):
+            data = json.loads(f.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict):
+                if not token and isinstance(data.get("token"), str) and len(data["token"]) > 20:
+                    token = data["token"].strip()
+                if not cf_clearance and isinstance(data.get("cf_clearance"), str):
+                    cf_clearance = data["cf_clearance"].strip()
+                cookies = data.get("cookies")
+                if not cf_clearance and isinstance(cookies, dict) and cookies.get("cf_clearance"):
+                    cf_clearance = str(cookies["cf_clearance"]).strip()
+    except Exception:
+        pass
+
+    if not token:
         return None
-    # Support JSON output if new cfsolve build emits {"token": "...", "cf_clearance": "..."}
-    for ln in reversed(stdout_text.splitlines()):
-        s = ln.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                obj = json.loads(s)
-                tok = obj.get("token") or obj.get("cf_turnstile_response") or obj.get("response")
-                if isinstance(tok, str) and len(tok) > 20:
-                    return tok.strip()
-            except Exception:
-                pass
-
-    lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
-    for ln in reversed(lines):
-        if ln.startswith(("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ", "Session", "Challenge")):
-            continue
-        # Extract token if prefixed like "token: 0.xxxx" or "cf-turnstile-response=0.xxxx"
-        m = re.search(r"(?:token|response)\s*[:=]\s*([A-Za-z0-9._-]{30,})", ln, re.I)
-        if m:
-            return m.group(1)
-        if len(ln) > 30 and " " not in ln:
-            return ln
-    return lines[-1] if lines and len(lines[-1]) > 30 and " " not in lines[-1] else None
+    return {"token": token, "cf_clearance": cf_clearance, "user_agent": user_agent}
 
 
-def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT):
-    bin_path = _resolve_cfsolve_bin()
-    if not bin_path:
-        print(f"   [cfsolve] ❌ binary not found ({CFSOLVE_BIN})", flush=True)
-        return None
-
-    # Fresh isolated temp directory per solve prevents stale cached api.js build mismatches (initial.rs)
+def _run_cfsolve_once(bin_path: str, url: str, sitekey: str, use_blank_page: bool, timeout: int) -> tuple[dict | None, str]:
     work_dir = tempfile.mkdtemp(prefix="cfsolve-")
     cwd_dir = None
     has_fp = bool(CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT))
@@ -345,8 +380,7 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
             cmd.extend(["--fingerprint", CFSOLVE_FINGERPRINT])
         if sitekey:
             cmd.extend(["--sitekey", sitekey])
-            # Only pass --blank-page if binary supports it and we aren't running a full challenge page
-            if "--blank-page" in help_txt:
+            if use_blank_page and "--blank-page" in help_txt:
                 cmd.append("--blank-page")
         if "--no-cache" in help_txt:
             cmd.append("--no-cache")
@@ -360,35 +394,69 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
             text=True,
             timeout=timeout,
         )
+        combined_err = (r.stderr or "") + "\n" + (r.stdout or "")
         if r.returncode != 0:
-            err_tail = (r.stderr or r.stdout or "")[-300:]
-            print(f"   [cfsolve] rc={r.returncode} err={err_tail}", flush=True)
-            # Clear cached help if unknown flag caused failure
-            if "unexpected argument" in err_tail.lower() or "unrecognized" in err_tail.lower():
-                global _CFSOLVE_HELP_CACHE
-                _CFSOLVE_HELP_CACHE = None
-            return None
+            return None, combined_err[-350:]
 
-        return _extract_token_from_stdout(r.stdout or "")
+        parsed = _parse_cfsolve_output(r.stdout or "", work_dir)
+        if not parsed:
+            return None, combined_err[-350:]
+        return parsed, ""
     except subprocess.TimeoutExpired:
-        print(f"   [cfsolve] timeout {timeout}s", flush=True)
-        return None
+        return None, f"timeout {timeout}s"
     except Exception as e:
-        print(f"   [cfsolve] error: {e}", flush=True)
-        return None
+        return None, str(e)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def solve_turnstile(page_path: str = "/login"):
+def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT) -> dict | None:
+    global _FULL_CHALLENGE_DETECTED, _CFSOLVE_HELP_CACHE
+    bin_path = _resolve_cfsolve_bin()
+    if not bin_path:
+        print(f"   [cfsolve] ❌ binary not found ({CFSOLVE_BIN})", flush=True)
+        return None
+
+    with _MODE_LOCK:
+        use_blank = False if _FULL_CHALLENGE_DETECTED else (CFSOLVE_USE_BLANK_PAGE != "0")
+
+    res, err_tail = _run_cfsolve_once(bin_path, url, sitekey, use_blank_page=use_blank, timeout=timeout)
+    if res:
+        return res
+
+    print(f"   [cfsolve] rc=1 err={err_tail}", flush=True)
+
+    if "unexpected argument" in err_tail.lower() or "unrecognized" in err_tail.lower():
+        _CFSOLVE_HELP_CACHE = None
+
+    # Exact fix for Railway log: "cloudflare-challenge" / "cfChlOut" / "challenge did not complete after the interaction POST"
+    # Switch off --blank-page so cfsolve runs the full challenge_page orchestrator & clearance flow
+    is_full_chl = any(
+        k in err_tail
+        for k in ("cloudflare-challenge", "cfChlOut", "challenge did not complete", "interaction POST")
+    )
+    if use_blank and is_full_chl:
+        with _MODE_LOCK:
+            _FULL_CHALLENGE_DETECTED = True
+        print("   [cfsolve] switching to full-page challenge mode (disabling --blank-page) & retrying...", flush=True)
+        time.sleep(0.5)
+        res2, err_tail2 = _run_cfsolve_once(bin_path, url, sitekey, use_blank_page=False, timeout=timeout)
+        if res2:
+            return res2
+        print(f"   [cfsolve] full-page retry failed: {err_tail2}", flush=True)
+
+    return None
+
+
+def solve_turnstile(page_path: str = "/login") -> dict | None:
     url = f"{BASE}{page_path}"
     for attempt in range(1, TURNSTILE_RETRIES + 1):
         with CFSOLVE_SEM:
-            tok = cfsolve_turnstile(url=url, sitekey=SITE_KEY)
-        if tok:
-            return tok
+            bundle = cfsolve_turnstile(url=url, sitekey=SITE_KEY)
+        if bundle and bundle.get("token"):
+            return bundle
         if attempt < TURNSTILE_RETRIES:
-            time.sleep(0.4 * attempt)
+            time.sleep(0.6 * attempt)
     return None
 
 
@@ -397,9 +465,9 @@ def _drain_stale_login_tokens():
     fresh = []
     while True:
         try:
-            tok, ts = _login_token_q.get_nowait()
-            if tok and (now - ts) <= TOKEN_MAX_AGE:
-                fresh.append((tok, ts))
+            bundle, ts = _login_token_q.get_nowait()
+            if bundle and bundle.get("token") and (now - ts) <= TOKEN_MAX_AGE:
+                fresh.append((bundle, ts))
         except queue.Empty:
             break
     for item in fresh:
@@ -409,64 +477,66 @@ def _drain_stale_login_tokens():
             break
 
 
-def _get_fast_login_token() -> str | None:
-    """Takes a fresh pre-solved /login token if available, otherwise solves directly."""
+def _get_fast_login_bundle() -> dict | None:
+    """Takes a fresh pre-solved /login bundle if available, otherwise solves directly."""
     now = time.time()
     while True:
         try:
-            tok, ts = _login_token_q.get_nowait()
-            if tok and (now - ts) <= TOKEN_MAX_AGE:
-                return tok
+            bundle, ts = _login_token_q.get_nowait()
+            if bundle and bundle.get("token") and (now - ts) <= TOKEN_MAX_AGE:
+                return bundle
         except queue.Empty:
             break
     return solve_turnstile("/login")
 
 
 def _idle_presolve_loop():
-    """Keeps up to 5 fresh /login tokens warm when bot is idle so batches start instantly."""
+    """Keeps fresh /login bundles warm when bot is idle so batches start instantly."""
     while True:
         try:
             _drain_stale_login_tokens()
             with _active_batches_lock:
                 busy = _active_check_batches > 0
             if busy or _login_token_q.full():
-                time.sleep(0.8)
+                time.sleep(1.0)
                 continue
-            tok = solve_turnstile("/login")
-            if tok:
+            bundle = solve_turnstile("/login")
+            if bundle:
                 try:
-                    _login_token_q.put_nowait((tok, time.time()))
+                    _login_token_q.put_nowait((bundle, time.time()))
                 except queue.Full:
                     pass
+            else:
+                time.sleep(1.5)
         except Exception:
-            time.sleep(1.5)
+            time.sleep(2.0)
 
 
 def _start_background_booking_presolve(uid: int):
     def _worker():
-        tok = solve_turnstile("/booking")
-        if not tok:
+        bundle = solve_turnstile("/booking")
+        if not bundle:
             return
         with STATE_LOCK:
             sess = user_sessions.get(uid)
             if sess and sess.get("mode") in ("claim_otp", "claim_new_upi"):
-                sess.setdefault("claim", {})["presolved_booking_token"] = {
-                    "token": tok,
+                sess.setdefault("claim", {})["presolved_booking_bundle"] = {
+                    "bundle": bundle,
                     "ts": time.time(),
                 }
 
     orchestrator_pool.submit(_worker)
 
 
-def _get_booking_token_fast(uid: int) -> str | None:
+def _get_booking_bundle_fast(uid: int) -> dict | None:
     with STATE_LOCK:
         sess = user_sessions.get(uid)
-        cached = (sess or {}).get("claim", {}).pop("presolved_booking_token", None) if sess else None
+        cached = (sess or {}).get("claim", {}).pop("presolved_booking_bundle", None) if sess else None
     if isinstance(cached, dict):
-        tok = cached.get("token")
+        bundle = cached.get("bundle")
         ts = cached.get("ts", 0.0)
-        if tok and (time.time() - ts) <= TOKEN_MAX_AGE:
-            return tok
+        if bundle and bundle.get("token") and (time.time() - ts) <= TOKEN_MAX_AGE:
+            return bundle
     return solve_turnstile("/booking")
 
 # ═══════════════════════════════ STRICT 12-CHAR CODE EXTRACTION ═══════════════════════════════
@@ -494,20 +564,26 @@ def extract_codes_flexible(text: str) -> list[str]:
     return found
 
 # ═══════════════════════════════ SITE CALLS ═══════════════════════════════
-def _new_browser_session() -> curl_requests.Session:
-    """Creates a clean session with realistic headers and fresh cookie jar (avoids stale cf_clearance/build issues)."""
+def _new_browser_session(bundle: dict | None = None) -> curl_requests.Session:
+    """Creates a clean session and attaches cf_clearance / matching UA if cfsolve solved a full challenge."""
     s = curl_requests.Session(impersonate=IMPERSONATE)
-    s.headers.update({
+    headers = {
         "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "accept-language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
         "cache-control": "no-cache",
         "pragma": "no-cache",
-    })
+    }
+    if bundle:
+        if bundle.get("user_agent"):
+            headers["user-agent"] = bundle["user_agent"]
+        if bundle.get("cf_clearance"):
+            s.cookies.set("cf_clearance", bundle["cf_clearance"], domain="www.golddropwins.com")
+            s.cookies.set("cf_clearance", bundle["cf_clearance"], domain=".golddropwins.com")
+    s.headers.update(headers)
     return s
 
 
 def submit_login(s, voucher, name, mobile, token):
-    # Realistic human form fill timing (interaction.rs / st_time sync)
     st_time_val = str(random.randint(14, 28))
     mp = curl_cffi.CurlMime()
     mp.addpart(name="vouchercode", data=voucher.encode(), content_type="text/plain")
@@ -547,7 +623,7 @@ def extract_error_hints(page_html: str) -> str:
         "already redeemed", "voucher not found", "invalid code",
         "mobile number is already", "already claimed", "already taken",
         "upi limit", "limit exceeded", "invalid upi",
-        "captcha", "turnstile", "security check",
+        "captcha", "turnstile", "security check", "just a moment",
     ]:
         if kw in low:
             hints.append(kw)
@@ -604,14 +680,13 @@ def check_single_code(voucher: str):
         name = random.choice(NAMES_POOL)
         s = None
         try:
-            s = _new_browser_session()
-            # On first attempt use fast pre-solved token; on retry force a brand-new solve
-            token = _get_fast_login_token() if attempt == 0 else solve_turnstile("/login")
-            if not token:
+            bundle = _get_fast_login_bundle() if attempt == 0 else solve_turnstile("/login")
+            if not bundle or not bundle.get("token"):
                 last_err = "turnstile solve failed"
                 continue
 
-            r = submit_login(s, code, name, mobile, token)
+            s = _new_browser_session(bundle)
+            r = submit_login(s, code, name, mobile, bundle["token"])
             loc = r.headers.get("location", "")
 
             if r.status_code == 303 and "/otp" in loc:
@@ -621,9 +696,8 @@ def check_single_code(voucher: str):
             if any(kw in diag_txt for kw in VOUCHER_DEAD_KEYWORDS):
                 return ("DEAD", "already used / invalid / expired")
 
-            # If Turnstile/captcha rejected (e.g., stale build/token), retry once with fresh solve
-            if any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile", "security check")):
-                last_err = "turnstile rejected"
+            if any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile", "security check", "just a moment")):
+                last_err = "turnstile/challenge rejected"
                 continue
 
             if "mobile" in diag_txt and ("already registered" in diag_txt or "already participated" in diag_txt):
@@ -653,13 +727,12 @@ def send_otp_for_claim(voucher: str, mobile: str):
     name = random.choice(NAMES_POOL)
 
     for attempt in range(2):
-        s = _new_browser_session()
-        token = _get_fast_login_token() if attempt == 0 else solve_turnstile("/login")
-        if not token:
-            s.close()
+        bundle = _get_fast_login_bundle() if attempt == 0 else solve_turnstile("/login")
+        if not bundle or not bundle.get("token"):
             return None, "Turnstile solve nahi ho paya, dubara try karein."
 
-        r = submit_login(s, code_to_use, name, mobile, token)
+        s = _new_browser_session(bundle)
+        r = submit_login(s, code_to_use, name, mobile, bundle["token"])
         loc = r.headers.get("location", "")
 
         if r.status_code == 303 and "/otp" in loc:
@@ -673,7 +746,7 @@ def send_otp_for_claim(voucher: str, mobile: str):
         s.close()
         if any(kw in diag_txt for kw in VOUCHER_DEAD_KEYWORDS):
             return None, "Voucher/code invalid ya already used hai."
-        if attempt == 0 and any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile")):
+        if attempt == 0 and any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile", "just a moment")):
             continue
         return None, diag_txt[:150] if diag_txt else f"OTP send nahi ho paya (status {r.status_code})."
 
@@ -702,16 +775,20 @@ def verify_otp_and_get_booking(s, otp: str):
 
 def attempt_claim_with_upi(uid: int, s, upi_id: str, st_otp_time: str):
     for attempt in range(2):
-        token2 = _get_booking_token_fast(uid) if attempt == 0 else solve_turnstile("/booking")
-        if not token2:
+        bundle2 = _get_booking_bundle_fast(uid) if attempt == 0 else solve_turnstile("/booking")
+        if not bundle2 or not bundle2.get("token"):
             return ("ERROR", "Booking Turnstile solve nahi ho paya.")
+
+        if bundle2.get("cf_clearance"):
+            s.cookies.set("cf_clearance", bundle2["cf_clearance"], domain="www.golddropwins.com")
+            s.cookies.set("cf_clearance", bundle2["cf_clearance"], domain=".golddropwins.com")
 
         r4 = s.post(
             f"{BASE}/bookingdetailsforoffer6upi",
             data={
                 "upivpn": upi_id.strip(),
                 "st_otp_time": st_otp_time,
-                "cf-turnstile-response": token2,
+                "cf-turnstile-response": bundle2["token"],
             },
             headers={
                 "origin": BASE,
@@ -726,7 +803,7 @@ def attempt_claim_with_upi(uid: int, s, upi_id: str, st_otp_time: str):
             return ("SUCCESS", f"successfully claimed to {upi_id}")
 
         diag_txt = (r4.text or "").lower() + " " + diagnose_redirect(s, loc4 or f"{BASE}/booking", referer=f"{BASE}/booking")
-        if attempt == 0 and any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile")):
+        if attempt == 0 and any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile", "just a moment")):
             continue
 
         upi_dead_kws = [
