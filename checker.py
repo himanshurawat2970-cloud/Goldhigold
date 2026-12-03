@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- 5 parallel workers (non-freezing on Railway) + background /login token pre-solve for speed
+- 5 parallel workers + background /login token pre-solve for speed
+- Synced with updated cfsolve Rust engine (multi-session / solver mode support, fresh build/cache handling, accurate timing)
 - Exact 12-char alphanumeric voucher code filter
 - Smart UPI handling & manual OTP claim
 """
@@ -35,6 +36,7 @@ CFSOLVE_FINGERPRINT = os.environ.get(
     "CFSOLVE_FINGERPRINT",
     "/home/ubuntu/cfsolve/profiles/safari-26-ios.json",
 ).strip()
+CFSOLVE_EXTRA_ARGS = os.environ.get("CFSOLVE_EXTRA_ARGS", "").strip()
 
 TELEGRAM_TOKEN = os.environ.get(
     "TELEGRAM_TOKEN",
@@ -47,7 +49,7 @@ MAX_USER_UPIS = 10
 PARALLEL_COUPONS = 5        # Exact 5 parallel workers
 CFSOLVE_CONCURRENCY = 5     # Hard cap of 5 concurrent cfsolve processes
 PRESOLVE_POOL_SIZE = 5      # Pre-solved /login tokens ready in background
-TOKEN_MAX_AGE = 210
+TOKEN_MAX_AGE = 150         # Keep tokens ultra-fresh (cfsolve v2.2+ strict build/timing window)
 CHECK_TIMEOUT = 20
 TURNSTILE_TIMEOUT = 55
 TURNSTILE_RETRIES = 2
@@ -258,6 +260,9 @@ MOBILES_POOL = load_mobile_pool()
 NAMES_POOL = load_name_pool()
 
 # ═══════════════════════════════ CFSOLVE TURNSTILE SOLVER ═══════════════════════════════
+_CFSOLVE_HELP_CACHE = None
+
+
 def _resolve_cfsolve_bin():
     candidates = [
         CFSOLVE_BIN,
@@ -278,16 +283,44 @@ def _resolve_cfsolve_bin():
     return None
 
 
+def _get_cfsolve_help(bin_path: str) -> str:
+    global _CFSOLVE_HELP_CACHE
+    if _CFSOLVE_HELP_CACHE is not None:
+        return _CFSOLVE_HELP_CACHE
+    try:
+        r = subprocess.run([bin_path, "--help"], capture_output=True, text=True, timeout=5)
+        _CFSOLVE_HELP_CACHE = (r.stdout or "") + "\n" + (r.stderr or "")
+    except Exception:
+        _CFSOLVE_HELP_CACHE = ""
+    return _CFSOLVE_HELP_CACHE
+
+
 def _extract_token_from_stdout(stdout_text: str):
     if not stdout_text:
         return None
+    # Support JSON output if new cfsolve build emits {"token": "...", "cf_clearance": "..."}
+    for ln in reversed(stdout_text.splitlines()):
+        s = ln.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                tok = obj.get("token") or obj.get("cf_turnstile_response") or obj.get("response")
+                if isinstance(tok, str) and len(tok) > 20:
+                    return tok.strip()
+            except Exception:
+                pass
+
     lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
     for ln in reversed(lines):
-        if ln.startswith(("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ")):
+        if ln.startswith(("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ", "Session", "Challenge")):
             continue
-        if len(ln) > 20 and " " not in ln:
+        # Extract token if prefixed like "token: 0.xxxx" or "cf-turnstile-response=0.xxxx"
+        m = re.search(r"(?:token|response)\s*[:=]\s*([A-Za-z0-9._-]{30,})", ln, re.I)
+        if m:
+            return m.group(1)
+        if len(ln) > 30 and " " not in ln:
             return ln
-    return lines[-1] if lines and len(lines[-1]) > 20 else None
+    return lines[-1] if lines and len(lines[-1]) > 30 and " " not in lines[-1] else None
 
 
 def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT):
@@ -296,6 +329,7 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
         print(f"   [cfsolve] ❌ binary not found ({CFSOLVE_BIN})", flush=True)
         return None
 
+    # Fresh isolated temp directory per solve prevents stale cached api.js build mismatches (initial.rs)
     work_dir = tempfile.mkdtemp(prefix="cfsolve-")
     cwd_dir = None
     has_fp = bool(CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT))
@@ -303,12 +337,21 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
         fp_path = Path(CFSOLVE_FINGERPRINT).resolve()
         cwd_dir = str(fp_path.parent.parent) if fp_path.parent.name == "profiles" else str(fp_path.parent)
 
+    help_txt = _get_cfsolve_help(bin_path)
+
     try:
         cmd = [bin_path, "--page", url, work_dir, "--solve"]
         if has_fp:
             cmd.extend(["--fingerprint", CFSOLVE_FINGERPRINT])
         if sitekey:
-            cmd.extend(["--sitekey", sitekey, "--blank-page"])
+            cmd.extend(["--sitekey", sitekey])
+            # Only pass --blank-page if binary supports it and we aren't running a full challenge page
+            if "--blank-page" in help_txt:
+                cmd.append("--blank-page")
+        if "--no-cache" in help_txt:
+            cmd.append("--no-cache")
+        if CFSOLVE_EXTRA_ARGS:
+            cmd.extend(CFSOLVE_EXTRA_ARGS.split())
 
         r = subprocess.run(
             cmd,
@@ -318,7 +361,12 @@ def cfsolve_turnstile(url: str, sitekey: str = SITE_KEY, timeout: int = TURNSTIL
             timeout=timeout,
         )
         if r.returncode != 0:
-            print(f"   [cfsolve] rc={r.returncode} err={(r.stderr or '')[-250:]}", flush=True)
+            err_tail = (r.stderr or r.stdout or "")[-300:]
+            print(f"   [cfsolve] rc={r.returncode} err={err_tail}", flush=True)
+            # Clear cached help if unknown flag caused failure
+            if "unexpected argument" in err_tail.lower() or "unrecognized" in err_tail.lower():
+                global _CFSOLVE_HELP_CACHE
+                _CFSOLVE_HELP_CACHE = None
             return None
 
         return _extract_token_from_stdout(r.stdout or "")
@@ -344,6 +392,23 @@ def solve_turnstile(page_path: str = "/login"):
     return None
 
 
+def _drain_stale_login_tokens():
+    now = time.time()
+    fresh = []
+    while True:
+        try:
+            tok, ts = _login_token_q.get_nowait()
+            if tok and (now - ts) <= TOKEN_MAX_AGE:
+                fresh.append((tok, ts))
+        except queue.Empty:
+            break
+    for item in fresh:
+        try:
+            _login_token_q.put_nowait(item)
+        except queue.Full:
+            break
+
+
 def _get_fast_login_token() -> str | None:
     """Takes a fresh pre-solved /login token if available, otherwise solves directly."""
     now = time.time()
@@ -358,9 +423,10 @@ def _get_fast_login_token() -> str | None:
 
 
 def _idle_presolve_loop():
-    """Keeps up to 5 /login tokens warm when bot is idle so batches start instantly."""
+    """Keeps up to 5 fresh /login tokens warm when bot is idle so batches start instantly."""
     while True:
         try:
+            _drain_stale_login_tokens()
             with _active_batches_lock:
                 busy = _active_check_batches > 0
             if busy or _login_token_q.full():
@@ -428,13 +494,27 @@ def extract_codes_flexible(text: str) -> list[str]:
     return found
 
 # ═══════════════════════════════ SITE CALLS ═══════════════════════════════
+def _new_browser_session() -> curl_requests.Session:
+    """Creates a clean session with realistic headers and fresh cookie jar (avoids stale cf_clearance/build issues)."""
+    s = curl_requests.Session(impersonate=IMPERSONATE)
+    s.headers.update({
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "accept-language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
+        "cache-control": "no-cache",
+        "pragma": "no-cache",
+    })
+    return s
+
+
 def submit_login(s, voucher, name, mobile, token):
+    # Realistic human form fill timing (interaction.rs / st_time sync)
+    st_time_val = str(random.randint(14, 28))
     mp = curl_cffi.CurlMime()
     mp.addpart(name="vouchercode", data=voucher.encode(), content_type="text/plain")
     mp.addpart(name="name", data=name.encode(), content_type="text/plain")
     mp.addpart(name="mobile", data=mobile.encode(), content_type="text/plain")
     mp.addpart(name="terms", data=b"on", content_type="text/plain")
-    mp.addpart(name="st_time", data=b"22", content_type="text/plain")
+    mp.addpart(name="st_time", data=st_time_val.encode(), content_type="text/plain")
     mp.addpart(name="cf-turnstile-response", data=token.encode(), content_type="text/plain")
     try:
         return s.post(
@@ -467,6 +547,7 @@ def extract_error_hints(page_html: str) -> str:
         "already redeemed", "voucher not found", "invalid code",
         "mobile number is already", "already claimed", "already taken",
         "upi limit", "limit exceeded", "invalid upi",
+        "captcha", "turnstile", "security check",
     ]:
         if kw in low:
             hints.append(kw)
@@ -517,14 +598,15 @@ def check_single_code(voucher: str):
     tried = set()
     last_err = "check failed"
 
-    for _ in range(2):
+    for attempt in range(2):
         mobile = _pick_mobile(tried)
         tried.add(mobile)
         name = random.choice(NAMES_POOL)
         s = None
         try:
-            s = curl_requests.Session(impersonate=IMPERSONATE)
-            token = _get_fast_login_token()
+            s = _new_browser_session()
+            # On first attempt use fast pre-solved token; on retry force a brand-new solve
+            token = _get_fast_login_token() if attempt == 0 else solve_turnstile("/login")
             if not token:
                 last_err = "turnstile solve failed"
                 continue
@@ -538,6 +620,11 @@ def check_single_code(voucher: str):
             diag_txt = diagnose_redirect(s, loc or f"{BASE}/")
             if any(kw in diag_txt for kw in VOUCHER_DEAD_KEYWORDS):
                 return ("DEAD", "already used / invalid / expired")
+
+            # If Turnstile/captcha rejected (e.g., stale build/token), retry once with fresh solve
+            if any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile", "security check")):
+                last_err = "turnstile rejected"
+                continue
 
             if "mobile" in diag_txt and ("already registered" in diag_txt or "already participated" in diag_txt):
                 with STATE_LOCK:
@@ -562,35 +649,42 @@ def check_single_code(voucher: str):
 
 
 def send_otp_for_claim(voucher: str, mobile: str):
-    s = curl_requests.Session(impersonate=IMPERSONATE)
-    token = _get_fast_login_token()
-    if not token:
-        s.close()
-        return None, "Turnstile solve nahi ho paya, dubara try karein."
-
     code_to_use = voucher.strip().upper()
     name = random.choice(NAMES_POOL)
-    r = submit_login(s, code_to_use, name, mobile, token)
-    loc = r.headers.get("location", "")
 
-    if r.status_code == 303 and "/otp" in loc:
-        try:
-            s.get(f"{BASE}/otp", headers={"referer": f"{BASE}/"}, timeout=CHECK_TIMEOUT)
-        except Exception:
-            pass
-        return s, None
+    for attempt in range(2):
+        s = _new_browser_session()
+        token = _get_fast_login_token() if attempt == 0 else solve_turnstile("/login")
+        if not token:
+            s.close()
+            return None, "Turnstile solve nahi ho paya, dubara try karein."
 
-    diag_txt = diagnose_redirect(s, loc or f"{BASE}/")
-    s.close()
-    if any(kw in diag_txt for kw in VOUCHER_DEAD_KEYWORDS):
-        return None, "Voucher/code invalid ya already used hai."
-    return None, diag_txt[:150] if diag_txt else f"OTP send nahi ho paya (status {r.status_code})."
+        r = submit_login(s, code_to_use, name, mobile, token)
+        loc = r.headers.get("location", "")
+
+        if r.status_code == 303 and "/otp" in loc:
+            try:
+                s.get(f"{BASE}/otp", headers={"referer": f"{BASE}/"}, timeout=CHECK_TIMEOUT)
+            except Exception:
+                pass
+            return s, None
+
+        diag_txt = diagnose_redirect(s, loc or f"{BASE}/")
+        s.close()
+        if any(kw in diag_txt for kw in VOUCHER_DEAD_KEYWORDS):
+            return None, "Voucher/code invalid ya already used hai."
+        if attempt == 0 and any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile")):
+            continue
+        return None, diag_txt[:150] if diag_txt else f"OTP send nahi ho paya (status {r.status_code})."
+
+    return None, "Turnstile verification failed, dubara try karein."
 
 
 def verify_otp_and_get_booking(s, otp: str):
+    otp_time_val = str(random.randint(9, 18))
     r2 = s.post(
         f"{BASE}/otp_check",
-        data={"otp": otp.strip(), "otp_time": "12"},
+        data={"otp": otp.strip(), "otp_time": otp_time_val},
         headers={"origin": BASE, "referer": f"{BASE}/otp"},
         allow_redirects=False,
         timeout=CHECK_TIMEOUT,
@@ -607,38 +701,44 @@ def verify_otp_and_get_booking(s, otp: str):
 
 
 def attempt_claim_with_upi(uid: int, s, upi_id: str, st_otp_time: str):
-    token2 = _get_booking_token_fast(uid)
-    if not token2:
-        return ("ERROR", "Booking Turnstile solve nahi ho paya.")
+    for attempt in range(2):
+        token2 = _get_booking_token_fast(uid) if attempt == 0 else solve_turnstile("/booking")
+        if not token2:
+            return ("ERROR", "Booking Turnstile solve nahi ho paya.")
 
-    r4 = s.post(
-        f"{BASE}/bookingdetailsforoffer6upi",
-        data={
-            "upivpn": upi_id.strip(),
-            "st_otp_time": st_otp_time,
-            "cf-turnstile-response": token2,
-        },
-        headers={
-            "origin": BASE,
-            "referer": f"{BASE}/booking",
-            "content-type": "application/x-www-form-urlencoded",
-        },
-        allow_redirects=False,
-        timeout=CHECK_TIMEOUT,
-    )
-    loc4 = r4.headers.get("location", "")
-    if r4.status_code == 303 and "/thankyou" in loc4:
-        return ("SUCCESS", f"successfully claimed to {upi_id}")
+        r4 = s.post(
+            f"{BASE}/bookingdetailsforoffer6upi",
+            data={
+                "upivpn": upi_id.strip(),
+                "st_otp_time": st_otp_time,
+                "cf-turnstile-response": token2,
+            },
+            headers={
+                "origin": BASE,
+                "referer": f"{BASE}/booking",
+                "content-type": "application/x-www-form-urlencoded",
+            },
+            allow_redirects=False,
+            timeout=CHECK_TIMEOUT,
+        )
+        loc4 = r4.headers.get("location", "")
+        if r4.status_code == 303 and "/thankyou" in loc4:
+            return ("SUCCESS", f"successfully claimed to {upi_id}")
 
-    diag_txt = (r4.text or "").lower() + " " + diagnose_redirect(s, loc4 or f"{BASE}/booking", referer=f"{BASE}/booking")
-    upi_dead_kws = [
-        "upi limit", "limit has been", "limit exceeded", "limit reached",
-        "already taken", "already claimed", "already received", "already redeemed",
-        "invalid upi", "upi is invalid", "upi not valid", "upi not found",
-    ]
-    if any(kw in diag_txt for kw in upi_dead_kws):
-        return ("UPI_DEAD", f"UPI {upi_id} used/invalid")
-    return ("ERROR", diag_txt[:150] if diag_txt else f"Claim failed (status {r4.status_code})")
+        diag_txt = (r4.text or "").lower() + " " + diagnose_redirect(s, loc4 or f"{BASE}/booking", referer=f"{BASE}/booking")
+        if attempt == 0 and any(kw in diag_txt for kw in ("verification failed", "captcha", "turnstile")):
+            continue
+
+        upi_dead_kws = [
+            "upi limit", "limit has been", "limit exceeded", "limit reached",
+            "already taken", "already claimed", "already received", "already redeemed",
+            "invalid upi", "upi is invalid", "upi not valid", "upi not found",
+        ]
+        if any(kw in diag_txt for kw in upi_dead_kws):
+            return ("UPI_DEAD", f"UPI {upi_id} used/invalid")
+        return ("ERROR", diag_txt[:150] if diag_txt else f"Claim failed (status {r4.status_code})")
+
+    return ("ERROR", "Booking Turnstile verification failed")
 
 # ═══════════════════════════════ TELEGRAM BOT UI ═══════════════════════════════
 bot = telebot.TeleBot(TELEGRAM_TOKEN, parse_mode="HTML")
