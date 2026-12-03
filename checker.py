@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- Fixed "Embedding page ... rc=1" on Railway by making --blank-page opt-in (CFSOLVE_BLANK_PAGE=0 by default)
-- Integrated g(2).py cfsolve engine (direct binary + fingerprint, 120s token max age, 30s active stale-purge, parallel presolve workers, startup smoke-test)
-- 5 parallel workers + background /login & /booking token pre-solve
-- Exact 12-char alphanumeric voucher code filter & smart UPI manual OTP claim
+GoldDrop Voucher Checker + Manual OTP Autoclaim Bot (Railway Diagnostics Build)
+- Prints full Railway environment, binary, fingerprint, site reachability, and full cfsolve stdout/stderr
+- Configurable --blank-page (default "0") and optional non-exit start via RAILWAY_ALLOW_START_ON_FAIL=1
+- Keeps full Check Codes + Autoclaim + Set UPI + Claim + /valid bot workflow intact
 """
 import os
 import re
@@ -31,14 +30,15 @@ BASE = "https://www.golddropwins.com"
 SITE_KEY = "0x4AAAAAAFZEPtnpaQiiYVv4"
 IMPERSONATE = "chrome124"
 
-# g(2).py exact binary & fingerprint paths (with env override fallback)
 CFSOLVE_BIN = os.environ.get("CFSOLVE_BIN", "/home/ubuntu/cfsolve/target/release/challenge").strip()
 CFSOLVE_FINGERPRINT = os.environ.get(
     "CFSOLVE_FINGERPRINT",
     "/home/ubuntu/cfsolve/profiles/safari-26-ios.json",
 ).strip()
-# Default "0" so full/embedded page context is used instead of failing on --blank-page
 CFSOLVE_BLANK_PAGE = os.environ.get("CFSOLVE_BLANK_PAGE", "0").strip().lower()
+CFSOLVE_EXTRA_ARGS = os.environ.get("CFSOLVE_EXTRA_ARGS", "").strip()
+RAILWAY_ALLOW_START_ON_FAIL = os.environ.get("RAILWAY_ALLOW_START_ON_FAIL", "0").strip().lower() in ("1", "true", "yes")
+DIAG_VERBOSE = os.environ.get("DIAG_VERBOSE", "1").strip().lower() in ("1", "true", "yes")
 
 TELEGRAM_TOKEN = os.environ.get(
     "TELEGRAM_TOKEN",
@@ -47,14 +47,14 @@ TELEGRAM_TOKEN = os.environ.get(
 ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
-# ═══════════════════════════════ SPEED & WORKER CONFIG (g(2).py style) ═══════════════════════════════
-PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "5"))
-CFSOLVE_CONCURRENCY = int(os.environ.get("CFSOLVE_CONCURRENCY", "5"))
-PRESOLVE_POOL_SIZE = int(os.environ.get("PRESOLVE_POOL_SIZE", "6"))
-PRESOLVE_WORKERS = int(os.environ.get("PRESOLVE_WORKERS", "3"))
-TOKEN_MAX_AGE = 120         # g(2).py exact: discard tokens older than 120s
-PURGE_INTERVAL = 30         # g(2).py exact: purge stale tokens every 30s
-CHECK_TIMEOUT = 20
+# ═══════════════════════════════ SPEED & WORKER CONFIG ═══════════════════════════════
+PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "3"))
+CFSOLVE_CONCURRENCY = int(os.environ.get("CFSOLVE_CONCURRENCY", "2"))
+PRESOLVE_POOL_SIZE = int(os.environ.get("PRESOLVE_POOL_SIZE", "4"))
+PRESOLVE_WORKERS = int(os.environ.get("PRESOLVE_WORKERS", "2"))
+TOKEN_MAX_AGE = 120
+PURGE_INTERVAL = 30
+CHECK_TIMEOUT = 25
 TURNSTILE_TIMEOUT = int(os.environ.get("TURNSTILE_TIMEOUT", "90"))
 TURNSTILE_RETRIES = 2
 MOBILE_COOLDOWN_SECS = 180
@@ -93,7 +93,6 @@ all_valid_set = set()
 _pending_batches = {}
 _pending_lock = threading.Lock()
 
-# g(2).py style pre-solve queue
 _token_queues = {"login": _tq.Queue(maxsize=PRESOLVE_POOL_SIZE)}
 _presolve_stop = threading.Event()
 _active_check_batches = 0
@@ -264,7 +263,7 @@ def load_name_pool() -> list[str]:
 MOBILES_POOL = load_mobile_pool()
 NAMES_POOL = load_name_pool()
 
-# ═══════════════════════════════ CFSOLVE ENGINE (g(2).py STYLE + BLANK-PAGE FIX) ═══════════════════════════════
+# ═══════════════════════════════ RAILWAY DIAGNOSTICS & CFSOLVE ═══════════════════════════════
 def _resolve_cfsolve_bin() -> str | None:
     candidates = [
         CFSOLVE_BIN,
@@ -287,14 +286,68 @@ def _resolve_cfsolve_bin() -> str | None:
     return None
 
 
+def print_railway_diagnostics():
+    print("═══════════════════ RAILWAY DIAGNOSTICS ═══════════════════", flush=True)
+    print(f"[ENV] cwd={os.getcwd()} pid={os.getpid()} python={sys.version.split()[0]}", flush=True)
+    print(f"[ENV] RAILWAY_ENVIRONMENT={os.environ.get('RAILWAY_ENVIRONMENT', '<unset>')}", flush=True)
+    print(f"[ENV] CFSOLVE_BIN_ENV={CFSOLVE_BIN!r}", flush=True)
+    print(f"[ENV] CFSOLVE_FINGERPRINT_ENV={CFSOLVE_FINGERPRINT!r}", flush=True)
+    print(f"[ENV] CFSOLVE_BLANK_PAGE={CFSOLVE_BLANK_PAGE!r} EXTRA_ARGS={CFSOLVE_EXTRA_ARGS!r}", flush=True)
+    print(f"[ENV] ALLOW_START_ON_FAIL={RAILWAY_ALLOW_START_ON_FAIL}", flush=True)
+
+    for c in [
+        CFSOLVE_BIN,
+        "/home/ubuntu/cfsolve/target/release/challenge",
+        "/home/ubuntu/cfsolve/target/release/cfsolve",
+        "/usr/local/bin/cfsolve",
+        "/app/cfsolve",
+    ]:
+        if c:
+            exists = os.path.exists(c)
+            is_exec = os.access(c, os.X_OK) if exists else False
+            size = os.path.getsize(c) if exists else -1
+            print(f"[BIN-CHECK] {c} -> exists={exists} exec={is_exec} size={size}", flush=True)
+
+    if CFSOLVE_FINGERPRINT:
+        fp_exists = os.path.exists(CFSOLVE_FINGERPRINT)
+        fp_size = os.path.getsize(CFSOLVE_FINGERPRINT) if fp_exists else -1
+        print(f"[FP-CHECK] {CFSOLVE_FINGERPRINT} -> exists={fp_exists} size={fp_size}", flush=True)
+
+    resolved = _resolve_cfsolve_bin()
+    if resolved:
+        try:
+            h = subprocess.run([resolved, "--help"], capture_output=True, text=True, timeout=8)
+            print(f"[HELP] rc={h.returncode} out={(h.stdout or '').strip()[:400]}", flush=True)
+            if h.stderr:
+                print(f"[HELP-ERR] {(h.stderr or '').strip()[:300]}", flush=True)
+        except Exception as e:
+            print(f"[HELP-EXC] {e}", flush=True)
+
+    # Quick reachability check to target site from Railway container
+    try:
+        r = curl_requests.get(f"{BASE}/login", impersonate=IMPERSONATE, timeout=15)
+        cf_mitigated = ("cf-mitigated" in {k.lower(): v for k, v in r.headers.items()}) or ("just a moment" in r.text.lower())
+        print(
+            f"[NET-CHECK] GET {BASE}/login -> status={r.status_code} bytes={len(r.content)} "
+            f"cf_mitigated={cf_mitigated} server={r.headers.get('server', '')}",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"[NET-CHECK-ERR] GET {BASE}/login failed: {type(e).__name__}: {e}", flush=True)
+
+    print("═════════════════════════════════════════════════════════════", flush=True)
+
+
 RESOLVED_CFSOLVE_BIN = _resolve_cfsolve_bin() or CFSOLVE_BIN
 
 
 def cfsolve_turnstile(url: str, sitekey: str | None = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT) -> str | None:
+    bin_path = _resolve_cfsolve_bin() or CFSOLVE_BIN
     work_dir = tempfile.mkdtemp(prefix="cfsolve-")
+    t0 = time.time()
     try:
         cmd = [
-            RESOLVED_CFSOLVE_BIN,
+            bin_path,
             "--page", url,
             work_dir,
             "--solve",
@@ -305,28 +358,50 @@ def cfsolve_turnstile(url: str, sitekey: str | None = SITE_KEY, timeout: int = T
             cmd.extend(["--sitekey", sitekey])
             if CFSOLVE_BLANK_PAGE in ("1", "true", "yes"):
                 cmd.append("--blank-page")
+        if CFSOLVE_EXTRA_ARGS:
+            cmd.extend(CFSOLVE_EXTRA_ARGS.split())
+
+        if DIAG_VERBOSE:
+            print(f"[cfsolve-diag] CMD: {' '.join(cmd)}", flush=True)
 
         with _cfsolve_sem:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
+        elapsed_ms = int((time.time() - t0) * 1000)
+        out_txt = (result.stdout or "").strip()
+        err_txt = (result.stderr or "").strip()
+
         if result.returncode != 0:
-            err_msg = ((result.stderr or "") + " " + (result.stdout or "")).strip()
-            print(f"[cfsolve] failed rc={result.returncode}: {err_msg[-300:]}", flush=True)
+            print(f"[cfsolve-diag] ❌ rc={result.returncode} in {elapsed_ms}ms url={url}", flush=True)
+            if err_txt:
+                print(f"[cfsolve-stderr] {err_txt[-1200:]}", flush=True)
+            if out_txt:
+                print(f"[cfsolve-stdout] {out_txt[-1200:]}", flush=True)
             return None
 
-        token = (result.stdout or "").strip()
-        if token:
-            lines = [ln.strip() for ln in token.splitlines() if ln.strip()]
+        if DIAG_VERBOSE and err_txt:
+            print(f"[cfsolve-warn-stderr] {err_txt[-600:]}", flush=True)
+
+        if out_txt:
+            lines = [ln.strip() for ln in out_txt.splitlines() if ln.strip()]
             cand = lines[-1] if lines else ""
             if cand and len(cand) > 20:
-                print(f"[cfsolve] ✅ token len={len(cand)}", flush=True)
+                print(f"[cfsolve] ✅ token len={len(cand)} in {elapsed_ms}ms", flush=True)
                 return cand
+
+        print(f"[cfsolve-diag] ❌ rc=0 in {elapsed_ms}ms but empty/short stdout: {out_txt!r}", flush=True)
         return None
-    except subprocess.TimeoutExpired:
-        print(f"[cfsolve] timeout ({timeout}s)", flush=True)
+    except subprocess.TimeoutExpired as e:
+        elapsed_ms = int((time.time() - t0) * 1000)
+        print(f"[cfsolve-diag] ⏰ TIMEOUT after {timeout}s ({elapsed_ms}ms) url={url}", flush=True)
+        if getattr(e, "stderr", None):
+            print(f"[cfsolve-timeout-stderr] {str(e.stderr)[-800:]}", flush=True)
+        if getattr(e, "stdout", None):
+            print(f"[cfsolve-timeout-stdout] {str(e.stdout)[-800:]}", flush=True)
         return None
     except Exception as e:
-        print(f"[cfsolve] exception: {e}", flush=True)
+        elapsed_ms = int((time.time() - t0) * 1000)
+        print(f"[cfsolve-diag] 💥 EXCEPTION in {elapsed_ms}ms: {type(e).__name__}: {e}", flush=True)
         return None
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -339,7 +414,7 @@ def solve_turnstile(page_path: str = "/login") -> str | None:
         if tok:
             return tok
         if attempt < TURNSTILE_RETRIES:
-            time.sleep(0.4 * attempt)
+            time.sleep(0.5 * attempt)
     return None
 
 
@@ -388,11 +463,11 @@ def _presolve_worker(key: str = "login"):
                 except _tq.Full:
                     pass
             else:
-                time.sleep(0.5)
+                time.sleep(1.5)
         except Exception as e:
             print(f"[presolve] err: {e}", flush=True)
-            time.sleep(1.0)
-        time.sleep(0.05)
+            time.sleep(2.0)
+        time.sleep(0.1)
 
 
 def start_presolve_workers():
@@ -586,6 +661,7 @@ def check_single_code(voucher: str):
 
             r = submit_login(s, code, name, mobile, token)
             loc = r.headers.get("location", "")
+            print(f"[LOGIN-POST] code={code} status={r.status_code} loc={loc!r}", flush=True)
 
             if r.status_code == 303 and "/otp" in loc:
                 return ("VALID", "voucher accepted")
@@ -609,6 +685,7 @@ def check_single_code(voucher: str):
             break
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
+            print(f"[CHECK-EXC] code={code} err={last_err}", flush=True)
             break
         finally:
             if s:
@@ -1142,32 +1219,27 @@ def handle_text(message):
 
 
 def main():
+    print_railway_diagnostics()
+
     resolved = _resolve_cfsolve_bin()
     if not resolved:
         print(f"❌ cfsolve not found: {CFSOLVE_BIN}", flush=True)
-        sys.exit(1)
-
-    if not os.path.exists(CFSOLVE_FINGERPRINT):
-        print(f"⚠️  Fingerprint missing: {CFSOLVE_FINGERPRINT}", flush=True)
+        if not RAILWAY_ALLOW_START_ON_FAIL:
+            sys.exit(1)
 
     print("🔎 cfsolve self-test...", flush=True)
     test_tok = cfsolve_turnstile(f"{BASE}/login", SITE_KEY, timeout=TURNSTILE_TIMEOUT)
     if not test_tok:
-        print("❌ cfsolve self-test FAILED — sitekey / fingerprint / binary jaanchein", flush=True)
-        print(f"   PAGE_URL : {BASE}/login", flush=True)
-        print(f"   SITEKEY  : {SITE_KEY}", flush=True)
-        print(f"   BIN      : {resolved}", flush=True)
-        print(f"   FINGERPR : {CFSOLVE_FINGERPRINT}", flush=True)
-        sys.exit(1)
+        print("❌ cfsolve self-test FAILED — upar [cfsolve-stderr]/[cfsolve-stdout]/[NET-CHECK] logs dekhein", flush=True)
+        if not RAILWAY_ALLOW_START_ON_FAIL:
+            sys.exit(1)
+        print("⚠️ RAILWAY_ALLOW_START_ON_FAIL=1 enabled — starting bot despite self-test failure", flush=True)
+    else:
+        print(f"✅ cfsolve working (token len={len(test_tok)})", flush=True)
+        start_presolve_workers()
 
-    print(f"✅ cfsolve working (token len={len(test_tok)})", flush=True)
-    print(f"✅ Binary    : {resolved}", flush=True)
-    print(f"✅ Fingerpr  : {CFSOLVE_FINGERPRINT}", flush=True)
-    print(f"✅ BlankPage : {CFSOLVE_BLANK_PAGE}", flush=True)
     print(f"[parallel] workers={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY} presolve={PRESOLVE_POOL_SIZE}", flush=True)
     print(f"[mobiles] {len(MOBILES_POOL)} mobiles in pool | [names] {len(NAMES_POOL)} names in pool", flush=True)
-
-    start_presolve_workers()
     print("GoldDrop Checker + Autoclaim Bot Running...", flush=True)
     bot.infinity_polling(skip_pending=True, timeout=30)
 
