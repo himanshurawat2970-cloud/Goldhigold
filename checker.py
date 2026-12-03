@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker + Manual OTP Autoclaim Bot
-- Integrated g(2).py exact cfsolve engine (direct binary + fingerprint, clean CLI args, 120s token max age, 30s active stale-purge, parallel presolve workers, startup smoke-test)
+- Fixed "Embedding page ... rc=1" on Railway by making --blank-page opt-in (CFSOLVE_BLANK_PAGE=0 by default)
+- Integrated g(2).py cfsolve engine (direct binary + fingerprint, 120s token max age, 30s active stale-purge, parallel presolve workers, startup smoke-test)
 - 5 parallel workers + background /login & /booking token pre-solve
 - Exact 12-char alphanumeric voucher code filter & smart UPI manual OTP claim
 """
@@ -36,6 +37,8 @@ CFSOLVE_FINGERPRINT = os.environ.get(
     "CFSOLVE_FINGERPRINT",
     "/home/ubuntu/cfsolve/profiles/safari-26-ios.json",
 ).strip()
+# Default "0" so full/embedded page context is used instead of failing on --blank-page
+CFSOLVE_BLANK_PAGE = os.environ.get("CFSOLVE_BLANK_PAGE", "0").strip().lower()
 
 TELEGRAM_TOKEN = os.environ.get(
     "TELEGRAM_TOKEN",
@@ -45,14 +48,14 @@ ADMIN_IDS = {7887708444}
 MAX_USER_UPIS = 10
 
 # ═══════════════════════════════ SPEED & WORKER CONFIG (g(2).py style) ═══════════════════════════════
-PARALLEL_COUPONS = 5        # Exact 5 parallel checker workers
-CFSOLVE_CONCURRENCY = 5     # Hard cap of 5 concurrent cfsolve processes
-PRESOLVE_POOL_SIZE = 6      # Pre-solved /login tokens ready in queue
-PRESOLVE_WORKERS = 3        # Parallel presolve background workers (safe for Railway/VPS)
+PARALLEL_COUPONS = int(os.environ.get("PARALLEL_COUPONS", "5"))
+CFSOLVE_CONCURRENCY = int(os.environ.get("CFSOLVE_CONCURRENCY", "5"))
+PRESOLVE_POOL_SIZE = int(os.environ.get("PRESOLVE_POOL_SIZE", "6"))
+PRESOLVE_WORKERS = int(os.environ.get("PRESOLVE_WORKERS", "3"))
 TOKEN_MAX_AGE = 120         # g(2).py exact: discard tokens older than 120s
 PURGE_INTERVAL = 30         # g(2).py exact: purge stale tokens every 30s
 CHECK_TIMEOUT = 20
-TURNSTILE_TIMEOUT = 90
+TURNSTILE_TIMEOUT = int(os.environ.get("TURNSTILE_TIMEOUT", "90"))
 TURNSTILE_RETRIES = 2
 MOBILE_COOLDOWN_SECS = 180
 MOBILE_FAIL_THRESHOLD = 5
@@ -261,7 +264,7 @@ def load_name_pool() -> list[str]:
 MOBILES_POOL = load_mobile_pool()
 NAMES_POOL = load_name_pool()
 
-# ═══════════════════════════════ CFSOLVE ENGINE (g(2).py EXACT STYLE) ═══════════════════════════════
+# ═══════════════════════════════ CFSOLVE ENGINE (g(2).py STYLE + BLANK-PAGE FIX) ═══════════════════════════════
 def _resolve_cfsolve_bin() -> str | None:
     candidates = [
         CFSOLVE_BIN,
@@ -288,7 +291,6 @@ RESOLVED_CFSOLVE_BIN = _resolve_cfsolve_bin() or CFSOLVE_BIN
 
 
 def cfsolve_turnstile(url: str, sitekey: str | None = SITE_KEY, timeout: int = TURNSTILE_TIMEOUT) -> str | None:
-    """Exact g(2).py cfsolve subprocess invocation."""
     work_dir = tempfile.mkdtemp(prefix="cfsolve-")
     try:
         cmd = [
@@ -300,19 +302,25 @@ def cfsolve_turnstile(url: str, sitekey: str | None = SITE_KEY, timeout: int = T
         if CFSOLVE_FINGERPRINT and os.path.exists(CFSOLVE_FINGERPRINT):
             cmd.extend(["--fingerprint", CFSOLVE_FINGERPRINT])
         if sitekey:
-            cmd.extend(["--sitekey", sitekey, "--blank-page"])
+            cmd.extend(["--sitekey", sitekey])
+            if CFSOLVE_BLANK_PAGE in ("1", "true", "yes"):
+                cmd.append("--blank-page")
 
         with _cfsolve_sem:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
         if result.returncode != 0:
-            print(f"[cfsolve] failed rc={result.returncode}: {(result.stderr or '')[:200]}", flush=True)
+            err_msg = ((result.stderr or "") + " " + (result.stdout or "")).strip()
+            print(f"[cfsolve] failed rc={result.returncode}: {err_msg[-300:]}", flush=True)
             return None
 
         token = (result.stdout or "").strip()
         if token:
-            print(f"[cfsolve] ✅ token len={len(token)}", flush=True)
-            return token
+            lines = [ln.strip() for ln in token.splitlines() if ln.strip()]
+            cand = lines[-1] if lines else ""
+            if cand and len(cand) > 20:
+                print(f"[cfsolve] ✅ token len={len(cand)}", flush=True)
+                return cand
         return None
     except subprocess.TimeoutExpired:
         print(f"[cfsolve] timeout ({timeout}s)", flush=True)
@@ -336,7 +344,6 @@ def solve_turnstile(page_path: str = "/login") -> str | None:
 
 
 def _purge_stale_tokens(key: str = "login") -> int:
-    """g(2).py style active stale token purger."""
     q = _token_queues[key]
     drained = []
     while True:
@@ -357,7 +364,6 @@ def _purge_stale_tokens(key: str = "login") -> int:
 
 
 def _presolve_worker(key: str = "login"):
-    """g(2).py style continuous background pre-solve worker."""
     q = _token_queues[key]
     last_purge = 0.0
     login_url = f"{BASE}/login"
@@ -374,7 +380,7 @@ def _presolve_worker(key: str = "login"):
             continue
 
         try:
-            tok = cfsolve_turnstile(login_url, SITE_KEY, timeout=60)
+            tok = cfsolve_turnstile(login_url, SITE_KEY, timeout=TURNSTILE_TIMEOUT)
             if tok:
                 try:
                     q.put_nowait((tok, time.time()))
@@ -400,8 +406,7 @@ def start_presolve_workers():
     print(f"✅ {PRESOLVE_WORKERS} Pre-solve workers started (queue depth={PRESOLVE_POOL_SIZE})", flush=True)
 
 
-def fast_solve(key: str = "login", timeout: int = 90) -> str | None:
-    """g(2).py style fast_solve with cache HIT/STALE/MISS logging."""
+def fast_solve(key: str = "login", timeout: int = TURNSTILE_TIMEOUT) -> str | None:
     q = _token_queues.get(key)
     if q is not None:
         while True:
@@ -1145,9 +1150,8 @@ def main():
     if not os.path.exists(CFSOLVE_FINGERPRINT):
         print(f"⚠️  Fingerprint missing: {CFSOLVE_FINGERPRINT}", flush=True)
 
-    # g(2).py style startup smoke-test
     print("🔎 cfsolve self-test...", flush=True)
-    test_tok = cfsolve_turnstile(f"{BASE}/login", SITE_KEY, timeout=20)
+    test_tok = cfsolve_turnstile(f"{BASE}/login", SITE_KEY, timeout=TURNSTILE_TIMEOUT)
     if not test_tok:
         print("❌ cfsolve self-test FAILED — sitekey / fingerprint / binary jaanchein", flush=True)
         print(f"   PAGE_URL : {BASE}/login", flush=True)
@@ -1159,6 +1163,7 @@ def main():
     print(f"✅ cfsolve working (token len={len(test_tok)})", flush=True)
     print(f"✅ Binary    : {resolved}", flush=True)
     print(f"✅ Fingerpr  : {CFSOLVE_FINGERPRINT}", flush=True)
+    print(f"✅ BlankPage : {CFSOLVE_BLANK_PAGE}", flush=True)
     print(f"[parallel] workers={PARALLEL_COUPONS} cfsolve_concurrency={CFSOLVE_CONCURRENCY} presolve={PRESOLVE_POOL_SIZE}", flush=True)
     print(f"[mobiles] {len(MOBILES_POOL)} mobiles in pool | [names] {len(NAMES_POOL)} names in pool", flush=True)
 
