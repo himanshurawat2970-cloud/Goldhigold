@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
 GoldDrop Voucher Checker — FAST & RESILIENT EDITION (chris124567/cfsolve)
+FIXED: env vars, Navigate-first solve, retry variance, token extraction,
+       mobile pool guard, race fixes, Railway-ready.
 """
 import os, re, sys, time, io, shutil, subprocess, tempfile, threading, html, json, random, traceback
 from pathlib import Path
@@ -14,34 +16,47 @@ from curl_cffi import requests as curl_requests
 # ═══════════════════════════════ CONFIG ═══════════════════════════════
 BASE        = "https://www.golddropwins.com"
 SITE_KEY    = "0x4AAAAAAFZEPtnpaQiiYVv4"
-IMPERSONATE = "chrome124"
+IMPERSONATE = os.environ.get("IMPERSONATE", "chrome124").strip()
 
+# ── Security: env vars with hardcoded fallback ──
+_DEFAULT_TOKEN  = "9210914281:AAFGCc9tu1SShpTP2iLaY1H0QxKdQpv6dRg"
+_DEFAULT_ADMINS = "7887708444"
+
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", _DEFAULT_TOKEN).strip()
+ADMIN_IDS_RAW  = os.environ.get("ADMIN_IDS", _DEFAULT_ADMINS).strip()
+ADMIN_IDS      = [int(x.strip()) for x in ADMIN_IDS_RAW.split(",") if x.strip().isdigit()]
+if not TELEGRAM_TOKEN:
+    print("❌ TELEGRAM_TOKEN missing.", flush=True)
+    sys.exit(1)
+if not ADMIN_IDS:
+    print("⚠️  ADMIN_IDS empty — admin commands disabled.", flush=True)
+
+# ── cfsolve paths ──
 CFSOLVE_DIR         = os.environ.get("CFSOLVE_DIR", "/home/ubuntu/cfsolve").strip()
 CFSOLVE_BIN         = os.environ.get("CFSOLVE_BIN", "").strip()
 CFSOLVE_FINGERPRINT = os.environ.get("CFSOLVE_FINGERPRINT", "").strip()
 CFSOLVE_PROXY       = os.environ.get("CFSOLVE_PROXY", "").strip()
+CFSOLVE_ACTION      = os.environ.get("CFSOLVE_ACTION", "").strip()
+CFSOLVE_CDATA       = os.environ.get("CFSOLVE_CDATA", "").strip()
 
-TELEGRAM_TOKEN = "8726532076:AAEdwCO1nbwtIiX71T4j0JHJxXlgArtsoPI"
-ADMIN_IDS = [7887708444]
+# ═══════════════════════════════ SPEED & RELIABILITY ═══════════════════════════════
+MAX_WORKERS              = int(os.environ.get("MAX_WORKERS", "2"))
+CFSOLVE_CONCURRENCY      = int(os.environ.get("CFSOLVE_CONCURRENCY", "2"))
+BULK_PARALLEL            = int(os.environ.get("BULK_PARALLEL", "3"))
+MAX_BULK_SIZE            = int(os.environ.get("MAX_BULK_SIZE", "10000"))
 
-# ═══════════════════════════════ SPEED & RELIABILITY SETTINGS ═══════════════════════════════
-MAX_WORKERS              = 2
-CFSOLVE_CONCURRENCY      = 2
-BULK_PARALLEL            = 3
-MAX_BULK_SIZE            = 10000
-
-CHECK_TIMEOUT            = 35
-TURNSTILE_TIMEOUT        = 110
-TURNSTILE_RETRIES        = 3
-CHECK_ATTEMPTS_PER_PASS  = 2
-ERROR_RETRY_PASSES       = 1
+CHECK_TIMEOUT            = int(os.environ.get("CHECK_TIMEOUT", "35"))
+TURNSTILE_TIMEOUT        = int(os.environ.get("TURNSTILE_TIMEOUT", "110"))
+TURNSTILE_RETRIES        = int(os.environ.get("TURNSTILE_RETRIES", "3"))
+CHECK_ATTEMPTS_PER_PASS  = int(os.environ.get("CHECK_ATTEMPTS_PER_PASS", "2"))
+ERROR_RETRY_PASSES       = int(os.environ.get("ERROR_RETRY_PASSES", "1"))
 INTER_REQUEST_DELAY      = (0.8, 2.0)
-MOBILE_COOLDOWN_SECS     = 180
-MOBILE_FAIL_THRESHOLD    = 5
+MOBILE_COOLDOWN_SECS     = int(os.environ.get("MOBILE_COOLDOWN_SECS", "180"))
+MOBILE_FAIL_THRESHOLD    = int(os.environ.get("MOBILE_FAIL_THRESHOLD", "5"))
 
-RATE_LIMIT_PER_USER_PER_MIN = 120
-RATE_LIMIT_BULK_PER_MIN     = 1200
-MAX_PENDING_PER_USER        = 200
+RATE_LIMIT_PER_USER_PER_MIN = int(os.environ.get("RATE_LIMIT_PER_USER_PER_MIN", "120"))
+RATE_LIMIT_BULK_PER_MIN     = int(os.environ.get("RATE_LIMIT_BULK_PER_MIN", "1200"))
+MAX_PENDING_PER_USER        = int(os.environ.get("MAX_PENDING_PER_USER", "200"))
 
 # ═══════════════════════════════ FILES ═══════════════════════════════
 VALID_FILE     = "valid_vouchers.txt"
@@ -82,6 +97,7 @@ progress         = {}
 known_admins     = set(ADMIN_IDS)
 
 mobile_stats     = defaultdict(lambda: {"fail": 0, "success": 0, "last_fail": 0.0})
+_net_err_lock    = threading.Lock()
 _consecutive_net_errors = 0
 
 # ═══════════════════════════════ POOLS ═══════════════════════════════
@@ -95,6 +111,8 @@ def load_mobile_pool():
     if not pool:
         pool = list(DEFAULT_MOBILES)
     print(f"[mobiles] {len(pool)} mobiles in pool", flush=True)
+    if len(pool) < 20:
+        print(f"[mobiles] ⚠️  pool chhota ({len(pool)}) — bulk ke liye mobiles.txt expand karein", flush=True)
     return pool
 
 def load_name_pool():
@@ -146,7 +164,7 @@ def load_progress():
     if Path(PROGRESS_FILE).exists():
         try:
             progress = json.loads(Path(PROGRESS_FILE).read_text(encoding="utf-8"))
-            print(f"[progress] loaded {len(progress)} historical records (live re-check enabled)", flush=True)
+            print(f"[progress] loaded {len(progress)} historical records", flush=True)
         except Exception as e:
             print(f"[progress load fail] {e}", flush=True)
             progress = {}
@@ -211,18 +229,24 @@ def _resolve_profile_path():
                 return str(jf.resolve())
     return None
 
+_TOKEN_RE = re.compile(r'^[A-Za-z0-9_\-\.]{20,}$')
+
 def _extract_token_from_stdout(stdout_text):
     if not stdout_text:
         return None
     lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+    skip_prefixes = ("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ", "cf_clearance=")
     for ln in reversed(lines):
-        if ln.startswith(("[", "Warning:", "Error:", "Fetched ", "Merged ", "Built ")):
+        if ln.startswith(skip_prefixes):
             continue
-        if len(ln) > 20 and " " not in ln:
+        if _TOKEN_RE.fullmatch(ln):
             return ln
-    return lines[-1] if lines and len(lines[-1]) > 20 else None
+    for ln in reversed(lines):
+        if len(ln) > 20 and " " not in ln and not ln.startswith(skip_prefixes):
+            return ln
+    return None
 
-def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT):
+def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT, mode="navigate"):
     bin_path = _resolve_cfsolve_bin()
     if not bin_path:
         print(f"   [cfsolve] ❌ binary not found (dir={CFSOLVE_DIR})", flush=True)
@@ -238,15 +262,31 @@ def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT):
     cwd_dir = CFSOLVE_DIR if (CFSOLVE_DIR and os.path.isdir(CFSOLVE_DIR)) else str(Path(profile_path).parent.parent)
 
     try:
-        cmd = [
-            bin_path,
-            "--page", url,
-            work_dir,
-            "--solve",
-            "--fingerprint", profile_path,
-        ]
-        if sitekey:
-            cmd.extend(["--sitekey", sitekey, "--blank-page"])
+        if mode == "navigate":
+            cmd = [
+                bin_path,
+                "--page", url,
+                work_dir,
+                "--solve",
+                "--fingerprint", profile_path,
+            ]
+        else:
+            if not sitekey:
+                return None
+            cmd = [
+                bin_path,
+                "--page", url,
+                work_dir,
+                "--solve",
+                "--fingerprint", profile_path,
+                "--sitekey", sitekey,
+                "--blank-page",
+            ]
+            if CFSOLVE_ACTION:
+                cmd.extend(["--action", CFSOLVE_ACTION])
+            if CFSOLVE_CDATA:
+                cmd.extend(["--cdata", CFSOLVE_CDATA])
+
         if CFSOLVE_PROXY:
             cmd.extend(["--proxy", CFSOLVE_PROXY])
 
@@ -259,38 +299,44 @@ def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT):
         )
         if r.returncode != 0:
             err_tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-250:]
-            print(f"   [cfsolve] rc={r.returncode}: {err_tail}", flush=True)
+            print(f"   [cfsolve:{mode}] rc={r.returncode}: {err_tail}", flush=True)
             return None
 
         tok = _extract_token_from_stdout(r.stdout or "")
         if tok:
-            print(f"   [cfsolve] ✅ token len={len(tok)}", flush=True)
+            print(f"   [cfsolve:{mode}] ✅ token len={len(tok)}", flush=True)
             return tok
         return None
     except subprocess.TimeoutExpired:
-        print(f"   [cfsolve] ⏱ timeout {timeout}s", flush=True)
+        print(f"   [cfsolve:{mode}] ⏱ timeout {timeout}s", flush=True)
         return None
     except Exception as e:
-        print(f"   [cfsolve] ❌ {e}", flush=True)
+        print(f"   [cfsolve:{mode}] ❌ {e}", flush=True)
         return None
     finally:
         shutil.rmtree(parent_tmp, ignore_errors=True)
 
 def solve_turnstile_with_retries():
-    """Try up to TURNSTILE_RETRIES times with backoff."""
+    with CFSOLVE_SEM:
+        token = cfsolve_turnstile(url=f"{BASE}/login", sitekey=SITE_KEY, mode="navigate")
+    if token:
+        return token
+
     for attempt in range(1, TURNSTILE_RETRIES + 1):
         with CFSOLVE_SEM:
-            token = cfsolve_turnstile(url=f"{BASE}/login", sitekey=SITE_KEY)
+            token = cfsolve_turnstile(url=f"{BASE}/login", sitekey=SITE_KEY, mode="blank")
         if token:
             return token
         if attempt < TURNSTILE_RETRIES:
             wait = min(2 ** attempt, 10) + random.uniform(0, 1)
-            print(f"   [turnstile] attempt {attempt}/{TURNSTILE_RETRIES} failed, "
+            print(f"   [turnstile] blank attempt {attempt}/{TURNSTILE_RETRIES} failed, "
                   f"retry in {wait:.1f}s", flush=True)
             time.sleep(wait)
     return None
 
 # ═══════════════════════════════ VOUCHER EXTRACTION ═══════════════════════════════
+_STRONG_CODE_RE = re.compile(r'^[A-Z0-9]{6,20}$', re.I)
+
 def extract_voucher(text):
     if not text:
         return None
@@ -306,12 +352,14 @@ def extract_voucher(text):
         m = re.search(p, text, re.I)
         if m:
             return m.group(1).upper()
-    if re.fullmatch(r'[A-Z0-9]{6,20}', text, re.I):
-        return text.upper()
+    if _STRONG_CODE_RE.fullmatch(text):
+        if any(c.isalpha() for c in text) and any(c.isdigit() for c in text):
+            return text.upper()
     for line in text.splitlines():
         line = line.strip()
         if re.fullmatch(r'[A-Z0-9]{8,20}', line, re.I):
-            return line.upper()
+            if any(c.isalpha() for c in line) and any(c.isdigit() for c in line):
+                return line.upper()
     for cand in re.findall(r'\b([A-Z0-9]{8,20})\b', text):
         if any(c.isalpha() for c in cand) and any(c.isdigit() for c in cand):
             return cand.upper()
@@ -355,8 +403,7 @@ def extract_error(page):
                "mobile number is already", "mobile already"]:
         if kw in low:
             hints.append(kw)
-    return {"messages": list(set(clean))[:5], "hints": hints,
-            "raw_len": len(page)}
+    return {"messages": list(set(clean))[:5], "hints": hints, "raw_len": len(page)}
 
 def diagnose_redirect(s, location):
     try:
@@ -375,8 +422,8 @@ VOUCHER_DEAD = [
     "voucher is already used", "winning code is already used",
     "invalid voucher", "invalid winning code", "correct winning code",
     "voucher expired", "code expired", "voucher not found",
-    "code not found", "already redeemed", "already used", "invalid code",
-    "not a valid", "not valid",
+    "code not found", "already redeemed", "already used",
+    "not a valid voucher", "not a valid code",
 ]
 MOBILE_CONFLICT_HINTS = [
     "mobile number is already", "mobile already registered",
@@ -407,9 +454,9 @@ def _pick_mobile(exclude=None):
             continue
         candidates.append(m)
     if not candidates:
-        candidates = sorted(MOBILES_POOL,
-                            key=lambda m: mobile_stats[m]["last_fail"])
-        candidates = candidates[:1]
+        avail = [m for m in MOBILES_POOL if m not in exclude] or list(MOBILES_POOL)
+        avail.sort(key=lambda m: mobile_stats[m]["last_fail"])
+        return avail[0]
     candidates.sort(key=lambda m: mobile_stats[m]["success"], reverse=True)
     top = candidates[:3]
     return random.choice(top)
@@ -431,7 +478,8 @@ def _single_http_attempt(voucher, mobile, name):
 
         r = submit_login(s, voucher, name, mobile, token)
         loc = r.headers.get("location", "")
-        _consecutive_net_errors = 0
+        with _net_err_lock:
+            _consecutive_net_errors = 0
 
         if r.status_code == 303 and "/otp" in loc:
             _mark_mobile_result(mobile, True)
@@ -445,8 +493,7 @@ def _single_http_attempt(voucher, mobile, name):
 
         if any(h in combined for h in MOBILE_CONFLICT_HINTS):
             _mark_mobile_result(mobile, False)
-            return ("ERROR_MOBILE_CONFLICT",
-                    f"mobile '{mobile}' conflict")
+            return ("ERROR_MOBILE_CONFLICT", f"mobile '{mobile}' conflict")
 
         if any(kw in combined for kw in VOUCHER_DEAD):
             matched = [kw for kw in VOUCHER_DEAD if kw in combined]
@@ -459,8 +506,10 @@ def _single_http_attempt(voucher, mobile, name):
                 f"loc={loc} hints='{combined[:100]}'")
 
     except Exception as e:
-        _consecutive_net_errors += 1
-        if _consecutive_net_errors == 5:
+        with _net_err_lock:
+            _consecutive_net_errors += 1
+            cur = _consecutive_net_errors
+        if cur == 5:
             print(f"\n[⚠️] 5 consecutive network errors — site may be down\n", flush=True)
         return ("ERROR", f"{type(e).__name__}: {e}")
     finally:
@@ -554,7 +603,7 @@ def pending_count(user_id):
     with STATE_LOCK:
         return pending_per_user[user_id]
 
-# ═══════════════════════════════ FORMAT (HTML, tap-to-copy) ═══════════════════════════════
+# ═══════════════════════════════ FORMAT (HTML) ═══════════════════════════════
 def code_block(voucher):
     return f"<code>{html.escape(voucher)}</code>"
 
@@ -583,9 +632,6 @@ def collect_vouchers_from_text(blob):
 # ═══════════════════════════════ BOT MODE ═══════════════════════════════
 def run_bot():
     import telebot
-
-    if TELEGRAM_TOKEN.startswith("PASTE_"):
-        print("❌ TELEGRAM_TOKEN set karo.", flush=True); return
 
     load_saved_valid()
     load_progress()
@@ -616,6 +662,8 @@ def run_bot():
     def notify_admins_valid(voucher, info, source_user):
         with STATE_LOCK:
             admins = set(known_admins)
+        if not admins:
+            return
         text = (f"🎉 <b>VALID VOUCHER FOUND!</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🎟 Voucher : {code_block(voucher)}\n"
@@ -646,7 +694,8 @@ def run_bot():
             "Commands:\n"
             "/stats — global stats\n"
             "/queue — your pending count\n"
-            "/unresolved — download ERROR list (admin)")
+            "/unresolved — download ERROR list (admin)\n"
+            "/valid — download VALID list (admin)")
 
     @bot.message_handler(commands=["stats"])
     def _stats(m):
@@ -686,7 +735,7 @@ def run_bot():
             safe_reply(m, "🎉 No unresolved errors!"); return
         try:
             with open(ERRORS_FILE, "rb") as f:
-                bot.send_document(m.chat.id, f, caption=f"⚠️ Unresolved errors")
+                bot.send_document(m.chat.id, f, caption="⚠️ Unresolved errors")
         except Exception as e:
             safe_reply(m, f"❌ {esc(e)}")
 
