@@ -178,7 +178,6 @@ def _resolve_cfsolve_bin():
         "/home/ubuntu/cfsolve/target/release/cfsolve",
         "/usr/local/bin/challenge",
         "/usr/local/bin/cfsolve",
-        "./target/release/challenge",
         "challenge",
         "cfsolve",
     ]
@@ -234,8 +233,7 @@ def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT):
         print(f"   [cfsolve] ❌ profile JSON not found (dir={CFSOLVE_DIR})", flush=True)
         return None
 
-    # cfsolve requires output dir to be empty or not exist yet
-    parent_tmp = tempfile.mkdtemp(prefix="cfsolve-run-")
+    parent_tmp = tempfile.mkdtemp(prefix="cfsolve-")
     work_dir = os.path.join(parent_tmp, "out")
     cwd_dir = CFSOLVE_DIR if (CFSOLVE_DIR and os.path.isdir(CFSOLVE_DIR)) else str(Path(profile_path).parent.parent)
 
@@ -260,22 +258,14 @@ def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT):
             timeout=timeout,
         )
         if r.returncode != 0:
-            full_out = (r.stdout or "").strip()
-            full_err = (r.stderr or "").strip()
-            print(
-                f"   [cfsolve] rc={r.returncode} cwd={cwd_dir} profile={profile_path}\n"
-                f"   [cfsolve] STDOUT:\n{full_out[-2000:]}\n"
-                f"   [cfsolve] STDERR:\n{full_err[-2000:]}",
-                flush=True,
-            )
+            err_tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-250:]
+            print(f"   [cfsolve] rc={r.returncode}: {err_tail}", flush=True)
             return None
 
         tok = _extract_token_from_stdout(r.stdout or "")
         if tok:
             print(f"   [cfsolve] ✅ token len={len(tok)}", flush=True)
             return tok
-
-        print(f"   [cfsolve] ⚠️ no valid token in stdout: {(r.stdout or '')[-500:]!r}", flush=True)
         return None
     except subprocess.TimeoutExpired:
         print(f"   [cfsolve] ⏱ timeout {timeout}s", flush=True)
@@ -287,13 +277,14 @@ def cfsolve_turnstile(url, sitekey=None, timeout=TURNSTILE_TIMEOUT):
         shutil.rmtree(parent_tmp, ignore_errors=True)
 
 def solve_turnstile_with_retries():
+    """Try up to TURNSTILE_RETRIES times with backoff."""
     for attempt in range(1, TURNSTILE_RETRIES + 1):
         with CFSOLVE_SEM:
             token = cfsolve_turnstile(url=f"{BASE}/login", sitekey=SITE_KEY)
         if token:
             return token
         if attempt < TURNSTILE_RETRIES:
-            wait = min(1.5 * attempt, 5) + random.uniform(0, 0.8)
+            wait = min(2 ** attempt, 10) + random.uniform(0, 1)
             print(f"   [turnstile] attempt {attempt}/{TURNSTILE_RETRIES} failed, "
                   f"retry in {wait:.1f}s", flush=True)
             time.sleep(wait)
@@ -914,7 +905,7 @@ def run_bot():
         threading.Thread(target=bulk_worker, daemon=True).start()
 
     print("🤖 Bot polling start (FAST & RESILIENT mode)", flush=True)
-    print(f"   Workers={MAX_WORKERS}  CFSOLVE_CONCURRENCY={CFSOLVE_CONCURRENCY}", flush=True)
+    print(f"   Workers={MAX_WORKERS}  CFSOLVE={CFSOLVE_CONCURRENCY}", flush=True)
     print(f"   Binary={_resolve_cfsolve_bin()}", flush=True)
     print(f"   Profile={_resolve_profile_path()}", flush=True)
     print(f"   Mobiles in pool: {len(MOBILES_POOL)}", flush=True)
